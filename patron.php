@@ -620,16 +620,9 @@ $itemTabUrl   = '?' . http_build_query(array_merge($tabBase, ['type' => 'item'])
                         <option value="24">24 months</option>
                     </select>
                 </label>
-                <button type="button"
-                        id="renew-membership-btn"
-                        class="patron-action-button"
-                        data-patron-id="<?= (int)$patron['PatronID'] ?>"
-                        data-last-renewed-on="<?= htmlspecialchars(
-                            $patron['MembershipLastRenewedOn']
-                                ? substr($patron['MembershipLastRenewedOn'], 0, 10)
-                                : '',
-                            ENT_QUOTES
-                        ) ?>">
+                <button type="submit"
+                    id="renew-membership-btn"
+                    class="patron-action-button">
                     <?= $expired ? 'Re-establish membership' : 'Renew membership' ?>
                 </button>
             </form>
