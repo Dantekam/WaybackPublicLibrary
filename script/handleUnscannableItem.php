@@ -56,7 +56,7 @@ try {
     echo json_encode([
         'ok' => true,
         'error_bin' => $stmt->fetchAll(PDO::FETCH_ASSOC)
-    ])
+    ]);
 
     $pdo->commit();
 

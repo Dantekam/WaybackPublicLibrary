@@ -63,6 +63,7 @@ try {
         'SELECT
             c.CheckOutID,
             c.PatronID,
+            p.HomeBranchID AS PatronHomeBranchID,
             c.DueDate,
             COALESCE(c.RenewalCount, 0) AS RenewalCount,
             CONCAT(p.FirstName, " ", p.LastName) AS patronName
@@ -83,6 +84,9 @@ try {
         $active = [
             'checkoutID' => (int)$loan['CheckOutID'],
             'patronID' => (int)$loan['PatronID'],
+            'patronHomeBranchID' => $loan['PatronHomeBranchID'] !== null
+                ? (int)$loan['PatronHomeBranchID']
+                : null,
             'patronName' => $loan['patronName'],
             'dueDate' => $loan['DueDate'],
             'renewalCount' => (int)$loan['RenewalCount']

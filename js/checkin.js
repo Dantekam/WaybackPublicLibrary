@@ -1,3 +1,4 @@
+
 (() => {
     'use strict';
 
@@ -13,10 +14,30 @@
 
     let busy = false;
     let pending = null;
+    let preferredBranch = null;
+    let branchesLoaded = false;
+
+    branch.required = true;
 
     const list = document.createElement('div');
 
     form.before(list);
+
+    // Display dates in MM/DD/YYYY format without changing
+    // the original database values.
+    function formatDate(value) {
+        if (!value) return '--';
+
+        const match = String(value).match(
+            /^(\d{4})-(\d{2})-(\d{2})/
+        );
+
+        if (!match) return value;
+
+        const [, year, month, day] = match;
+
+        return `${month}/${day}/${year}`;
+    }
 
     function field(key, value) {
         document.querySelectorAll(`[data-field="${key}"]`)
@@ -38,6 +59,22 @@
     function cancel() {
         pending = null;
         $('checkinConfirmation').hidden = true;
+    }
+
+    // Automatically select the first patron's home branch.
+    // Staff may still choose another return location.
+    function selectDefaultBranch() {
+        if (!branchesLoaded || !preferredBranch || branch.value) {
+            return;
+        }
+
+        const matchingBranch = [...branch.options].find(
+            option => option.value === String(preferredBranch)
+        );
+
+        if (matchingBranch) {
+            branch.value = matchingBranch.value;
+        }
     }
 
     function render() {
@@ -70,6 +107,11 @@
 
                 queue.delete(id);
 
+                if (!queue.size) {
+                    preferredBranch = null;
+                    branch.value = '';
+                }
+
                 cancel();
                 render();
             };
@@ -79,7 +121,7 @@
         }
 
         $('checkinLibraryItem').disabled =
-            busy || !queue.size;
+            busy || !queue.size || !branch.value;
 
         $('findCheckinItem').disabled = busy;
     }
@@ -132,7 +174,11 @@
 
             field('branchName', item.homeBranchName);
             field('patronName', item.activeCheckout?.patronName);
-            field('dueDate', item.activeCheckout?.dueDate);
+
+            field(
+                'dueDate',
+                formatDate(item.activeCheckout?.dueDate)
+            );
 
             if (!item.activeCheckout ||
                 item.status !== 'CheckedOut') {
@@ -149,12 +195,27 @@
                 throw new Error('Return queue limit reached.');
             }
 
+            // Default to the patron's home branch for the
+            // first item in the return queue.
+            if (!queue.size) {
+                preferredBranch =
+                    item.activeCheckout.patronHomeBranchID ?? null;
+
+                selectDefaultBranch();
+            }
+
             queue.set(id, item);
 
             input.value = '';
             input.focus();
 
-            message('Item added to return queue.');
+            if (!branch.value) {
+                message(
+                    'Item added to return queue. Please select a return branch.'
+                );
+            } else {
+                message('Item added to return queue.');
+            }
 
         } catch (error) {
             message(error.message, true);
@@ -168,7 +229,17 @@
     form.addEventListener('submit', event => {
         event.preventDefault();
 
-        if (busy || !queue.size || !branch.value) {
+        if (busy || !queue.size) {
+            return;
+        }
+
+        if (!branch.value) {
+            message(
+                'Please select a valid return branch.',
+                true
+            );
+
+            branch.focus();
             return;
         }
 
@@ -186,7 +257,10 @@
 
     $('cancelCheckinBtn').onclick = cancel;
 
-    branch.onchange = cancel;
+    branch.onchange = () => {
+        cancel();
+        render();
+    };
 
     $('confirmCheckinBtn').onclick = async () => {
         if (busy || !pending) return;
@@ -222,6 +296,9 @@
 
             queue.clear();
 
+            preferredBranch = null;
+            branch.value = '';
+
             field(
                 'summaryCopyID',
                 returned.map(r => r.itemCopyID).join(', ')
@@ -229,12 +306,14 @@
 
             field(
                 'summaryDueDate',
-                returned.map(r => r.dueDate || '--').join(', ')
+                returned.map(r =>
+                    formatDate(r.dueDate)
+                ).join(', ')
             );
 
             field(
                 'summaryCheckinDate',
-                returned[0].returnDate
+                formatDate(returned[0].returnDate)
             );
 
             field(
@@ -290,6 +369,11 @@
                     new Option(b.BranchName, b.BranchID)
                 );
             }
+
+            branchesLoaded = true;
+
+            selectDefaultBranch();
+            render();
         })
         .catch(error => {
             message(error.message, true);

@@ -3,6 +3,12 @@ header('Content-Type: application/json; charset=utf-8');
 
 require __DIR__ . '/db_connect.php';
 
+date_default_timezone_set('America/New_York');
+
+const ROOM_MAX_ATTENDANCE = 15;
+const ROOM_OPEN_TIME = '09:00';
+const ROOM_CLOSE_TIME = '21:00';
+
 function respond($data, $code = 200)
 {
     http_response_code($code);
@@ -151,6 +157,27 @@ try {
         if ($end <= $start) {
             throw new DomainException(
                 'End time must be after the start time.'
+            );
+        }
+        
+        if ($start->format('Y-m-d') !== $end->format('Y-m-d')) {
+            throw new DomainException(
+                'Reservations must begin and end on the same day.'
+            );
+        }
+        
+        if (
+            $start->format('H:i') < ROOM_OPEN_TIME ||
+            $end->format('H:i') > ROOM_CLOSE_TIME
+        ) {
+            throw new DomainException(
+                'Room reservations must occur between 9:00 AM and 9:00 PM.'
+            );
+        }
+        
+        if ($attendance > ROOM_MAX_ATTENDANCE) {
+            throw new DomainException(
+                'Community rooms accommodate a maximum of 15 people.'
             );
         }
 

@@ -214,65 +214,152 @@ function applyAction(
     }
 
     if ($action === 'startTransport') {
-        if ($status !== 'Processing' ||
+        if (
+            $status !== 'Processing' ||
             $routing !== 'AwaitingTransport' ||
-            !$copy['DestinationBranchID']) {
+            !$copy['DestinationBranchID']
+        ) {
             throw new DomainException(
                 "Copy {$id} is not awaiting transport."
             );
         }
-
+    
         if (activeLoanCount($pdo, $id) > 0) {
             throw new DomainException(
                 "Copy {$id} still has an active checkout."
             );
         }
-
+    
+        $destination = (int)$copy['DestinationBranchID'];
+    
+        $reservation = activeReservation($pdo, $id);
+    
+        if ($reservation) {
+            if ($reservation['Status'] !== 'Pending') {
+                throw new DomainException(
+                    "Copy {$id} has a ready reservation."
+                );
+            }
+    
+            $destination = (int)$reservation['PickupBranchID'];
+        }
+    
+        if (!$currentBranchID || !$destination) {
+            throw new DomainException(
+                "Copy {$id} has invalid routing information."
+            );
+        }
+    
+        $stmt = $pdo->prepare(
+            'SELECT BranchID
+             FROM Branch
+             WHERE BranchID = ?'
+        );
+    
+        $stmt->execute([$destination]);
+    
+        if (!$stmt->fetchColumn()) {
+            throw new DomainException(
+                "Copy {$id} has an invalid destination."
+            );
+        }
+    
+        if ($destination === $currentBranchID) {
+            throw new DomainException(
+                "Copy {$id} is already at its required branch."
+            );
+        }
+    
         $stmt = $pdo->prepare(
             "UPDATE Item_Copy
-             SET RoutingStatus = 'InTransit'
+             SET Status = 'Processing',
+                 RoutingStatus = 'InTransit',
+                 DestinationBranchID = ?
              WHERE ItemCopyID = ?"
         );
-
-        $stmt->execute([$id]);
+    
+        $stmt->execute([$destination, $id]);
+    
         return;
     }
 
     if ($action === 'confirmArrival') {
-        if ($status !== 'Processing' ||
+        if (
+            $status !== 'Processing' ||
             $routing !== 'InTransit' ||
-            !$copy['DestinationBranchID']) {
+            !$copy['DestinationBranchID']
+        ) {
             throw new DomainException(
                 "Copy {$id} is not in transit."
             );
         }
-
+    
         if (activeLoanCount($pdo, $id) > 0) {
             throw new DomainException(
                 "Copy {$id} still has an active checkout."
             );
         }
-
-        $reservation = activeReservation($pdo, $id);
-
-        if ($reservation &&
-            (int)$reservation['PickupBranchID'] !==
-            (int)$copy['DestinationBranchID']) {
+    
+        $arrivalBranchID = (int)$copy['DestinationBranchID'];
+    
+        $stmt = $pdo->prepare(
+            'SELECT BranchID
+             FROM Branch
+             WHERE BranchID = ?'
+        );
+    
+        $stmt->execute([$arrivalBranchID]);
+    
+        if (!$stmt->fetchColumn()) {
             throw new DomainException(
-                "Copy {$id} is traveling to the wrong " .
-                "branch for its reservation."
+                "Copy {$id} has an invalid destination branch."
             );
         }
-
+    
+        $reservation = activeReservation($pdo, $id);
+    
+        $nextRouting = 'Arrived';
+        $nextDestination = null;
+    
+        if ($reservation) {
+            if ($reservation['Status'] !== 'Pending') {
+                throw new DomainException(
+                    "Copy {$id} has an inconsistent ready reservation."
+                );
+            }
+    
+            $pickupBranchID = (int)$reservation['PickupBranchID'];
+    
+            $stmt->execute([$pickupBranchID]);
+    
+            if (!$pickupBranchID || !$stmt->fetchColumn()) {
+                throw new DomainException(
+                    "Copy {$id} has an invalid reservation pickup branch."
+                );
+            }
+    
+            if ($pickupBranchID !== $arrivalBranchID) {
+                $nextRouting = 'AwaitingTransport';
+                $nextDestination = $pickupBranchID;
+            }
+        }
+    
         $stmt = $pdo->prepare(
             "UPDATE Item_Copy
-             SET CurrentBranchID = DestinationBranchID,
-                 DestinationBranchID = NULL,
-                 RoutingStatus = 'Arrived'
+             SET Status = 'Processing',
+                 CurrentBranchID = ?,
+                 DestinationBranchID = ?,
+                 RoutingStatus = ?
              WHERE ItemCopyID = ?"
         );
-
-        $stmt->execute([$id]);
+    
+        $stmt->execute([
+            $arrivalBranchID,
+            $nextDestination,
+            $nextRouting,
+            $id
+        ]);
+    
         return;
     }
 
@@ -312,30 +399,57 @@ function applyAction(
     }
 
     if ($action === 'confirmShelved') {
-        if ($status !== 'Processing' ||
+        if (
+            $status !== 'Processing' ||
             !in_array(
                 $routing,
                 ['AwaitingReshelving', 'NotApplicable'],
                 true
-            )) {
+            )
+        ) {
             throw new DomainException(
                 "Copy {$id} is not ready for shelving."
             );
         }
-
+    
+        if (!$currentBranchID) {
+            throw new DomainException(
+                "Copy {$id} has no current branch."
+            );
+        }
+    
+        if ($copy['DestinationBranchID'] !== null) {
+            throw new DomainException(
+                "Copy {$id} still has a scheduled destination."
+            );
+        }
+    
         if (activeLoanCount($pdo, $id) > 0) {
             throw new DomainException(
                 "Copy {$id} has an active checkout."
             );
         }
-
+    
         if (activeReservation($pdo, $id)) {
             throw new DomainException(
-                "Copy {$id} has an active reservation. " .
-                "Process its hold before shelving."
+                "Copy {$id} has an active reservation. Prepare its pickup instead."
             );
         }
-
+    
+        $stmt = $pdo->prepare(
+            'SELECT BranchID
+             FROM Branch
+             WHERE BranchID = ?'
+        );
+    
+        $stmt->execute([$currentBranchID]);
+    
+        if (!$stmt->fetchColumn()) {
+            throw new DomainException(
+                "Copy {$id} has an invalid current branch."
+            );
+        }
+    
         $stmt = $pdo->prepare(
             "UPDATE Item_Copy
              SET Status = 'Available',
@@ -343,8 +457,9 @@ function applyAction(
                  DestinationBranchID = NULL
              WHERE ItemCopyID = ?"
         );
-
+    
         $stmt->execute([$id]);
+    
         return;
     }
 

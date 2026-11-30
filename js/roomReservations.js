@@ -1,3 +1,4 @@
+
 (() => {
     'use strict';
 
@@ -9,6 +10,11 @@
     const statusFilter = $('roomStatusFilter');
     const search = $('roomSearch');
     const rows = $('roomReservationRows');
+
+    // Proposed operating hours; confirm with client and PHP.
+    const ROOM_OPEN_TIME = '09:00';
+    const ROOM_CLOSE_TIME = '21:00';
+    const MAX_ATTENDANCE = 15;
 
     let rooms = [];
     let reservations = [];
@@ -69,7 +75,7 @@
             option(
                 roomSelect,
                 room.RoomID,
-                `${room.BranchName} — ${room.RoomName} (${room.Capacity} people)`
+                `${room.BranchName} — ${room.RoomName} (${Math.min(Number(room.Capacity), MAX_ATTENDANCE)} people)`
             );
 
             branches.set(
@@ -82,8 +88,13 @@
             option(branchFilter, id, name);
         }
 
-        roomSelect.value = selectedRoom;
-        branchFilter.value = selectedBranch;
+        if ([...roomSelect.options].some(item => item.value === selectedRoom)) {
+            roomSelect.value = selectedRoom;
+        }
+
+        if ([...branchFilter.options].some(item => item.value === selectedBranch)) {
+            branchFilter.value = selectedBranch;
+        }
 
         updateCapacity();
     }
@@ -94,17 +105,95 @@
         );
 
         const attendance = $('roomAttendance');
+        const capacityMessage = $('roomCapacityMessage');
+        attendance.min = 1;
 
         if (!room) {
-            $('roomCapacityMessage').textContent = '';
-            attendance.removeAttribute('max');
+            attendance.max = MAX_ATTENDANCE;
+            capacityMessage.textContent =
+                'Proposed operating hours: 9:00 AM–9:00 PM (pending confirmation).';
             return;
         }
 
-        attendance.max = room.Capacity;
+        const capacity = Math.min(Number(room.Capacity), MAX_ATTENDANCE);
+        attendance.max = capacity;
 
-        $('roomCapacityMessage').textContent =
-            `Maximum room capacity: ${room.Capacity} people.`;
+        capacityMessage.textContent =
+            `Maximum capacity: ${capacity} people. Proposed hours: ` +
+            '9:00 AM–9:00 PM (pending confirmation).';
+    }
+
+    function validateReservation(data) {
+        const patronID = String(data.get('patronID') || '').trim();
+        const roomID = String(data.get('roomID') || '').trim();
+        const eventName = String(data.get('eventName') || '').trim();
+        const attendanceText = String(data.get('expectedAttendance') || '').trim();
+        const attendance = Number(attendanceText);
+        const start = String(data.get('startDateTime') || '');
+        const end = String(data.get('endDateTime') || '');
+
+        if (!/^\d+$/.test(patronID) || Number(patronID) <= 0) {
+            return 'Enter a valid patron ID.';
+        }
+
+        const room = rooms.find(item => String(item.RoomID) === roomID);
+
+        if (!room) {
+            return 'Select a valid community room.';
+        }
+
+        if (!eventName || eventName.length > 150) {
+            return 'Enter an event name of up to 150 characters.';
+        }
+
+        const allowedCapacity = Math.min(
+            Number(room.Capacity),
+            MAX_ATTENDANCE
+        );
+
+        if (
+            !attendanceText ||
+            !Number.isInteger(attendance) ||
+            attendance < 1 ||
+            attendance > allowedCapacity
+        ) {
+            return `Expected attendance must be between 1 and ${allowedCapacity}.`;
+        }
+
+        const dateTimePattern = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}$/;
+
+        if (
+            !dateTimePattern.test(start) ||
+            !dateTimePattern.test(end) ||
+            Number.isNaN(new Date(start).getTime()) ||
+            Number.isNaN(new Date(end).getTime())
+        ) {
+            return 'Enter valid reservation start and end dates.';
+        }
+
+        if (start >= end) {
+            return 'End time must be after the start time.';
+        }
+
+        if (start.slice(0, 10) !== end.slice(0, 10)) {
+            return 'Reservations must begin and end on the same day.';
+        }
+
+        // Server remains authoritative for eligibility, overlaps,
+        // room capacity, dates, and operating hours.
+        if (
+            start.slice(11, 16) < ROOM_OPEN_TIME ||
+            end.slice(11, 16) > ROOM_CLOSE_TIME
+        ) {
+            return 'Reservations must occur between 9:00 AM and 9:00 PM ' +
+                '(proposed hours pending client confirmation).';
+        }
+
+        if (new Date(start).getTime() <= Date.now()) {
+            return 'Reservation start time must be in the future.';
+        }
+
+        return null;
     }
 
     function formatDate(value) {
@@ -174,7 +263,6 @@
             element.colSpan = 9;
 
             rows.appendChild(row);
-
             return;
         }
 
@@ -281,8 +369,10 @@
         try {
             const data = await request();
 
-            rooms = data.rooms;
-            reservations = data.reservations;
+            rooms = Array.isArray(data.rooms) ? data.rooms : [];
+            reservations = Array.isArray(data.reservations)
+                ? data.reservations
+                : [];
 
             renderRooms();
             renderReservations();
@@ -302,6 +392,12 @@
         if (busy) return;
 
         const data = new FormData(form);
+        const validationError = validateReservation(data);
+
+        if (validationError) {
+            message('roomCreateMessage', validationError, true);
+            return;
+        }
 
         data.set('action', 'create');
 
@@ -374,6 +470,13 @@
 
     $('roomStart').addEventListener('change', () => {
         $('roomEnd').min = $('roomStart').value;
+
+        if (
+            $('roomEnd').value &&
+            $('roomEnd').value < $('roomStart').value
+        ) {
+            $('roomEnd').value = '';
+        }
     });
 
     load();
