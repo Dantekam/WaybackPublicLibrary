@@ -1,45 +1,95 @@
 (() => {
     'use strict';
 
-    const renewBtn = document.getElementById('renew-membership-btn');
-    const statusEl = document.getElementById('patron-action-message');
+    const $ = id => document.getElementById(id);
+
+    const renewBtn = $('renew-membership-btn');
+    const statusEl = $('patron-action-message');
 
     function localToday() {
         const date = new Date();
 
-        const year = date.getFullYear();
-
-        const month = String(
-            date.getMonth() + 1
-        ).padStart(2, '0');
-
-        const day = String(
-            date.getDate()
-        ).padStart(2, '0');
-
-        return `${year}-${month}-${day}`;
+        return [
+            date.getFullYear(),
+            String(date.getMonth() + 1).padStart(2, '0'),
+            String(date.getDate()).padStart(2, '0')
+        ].join('-');
     }
 
     function setStatus(text, error = false) {
         if (!statusEl) return;
 
         statusEl.textContent = text;
-
-        statusEl.classList.toggle(
-            'is-error',
-            error
-        );
+        statusEl.classList.toggle('is-error', error);
     }
 
+    function confirmAction(button, label, callback) {
+        if (button.dataset.confirming === 'true') {
+            button.dataset.confirming = 'false';
+            button.textContent = button.dataset.originalLabel;
+
+            callback();
+
+            return;
+        }
+
+        button.dataset.originalLabel = button.textContent;
+        button.dataset.confirming = 'true';
+        button.textContent = label;
+        button.classList.add('confirm-action');
+
+        setTimeout(() => {
+            if (button.dataset.confirming === 'true') {
+                button.dataset.confirming = 'false';
+                button.textContent = button.dataset.originalLabel;
+                button.classList.remove('confirm-action');
+            }
+        }, 8000);
+    }
+
+    document.querySelectorAll('form[data-confirm-payment]')
+        .forEach(form => {
+            const button = form.querySelector(
+                'button[type="submit"], button:not([type])'
+            );
+
+            if (!button) return;
+
+            form.addEventListener('submit', event => {
+                if (form.dataset.confirmed === 'true') {
+                    button.disabled = true;
+                    button.textContent = 'Processing...';
+                    return;
+                }
+
+                event.preventDefault();
+
+                confirmAction(
+                    button,
+                    form.dataset.confirmPayment,
+                    () => {
+                        form.dataset.confirmed = 'true';
+                        form.requestSubmit();
+                    }
+                );
+            });
+
+            form.querySelectorAll('input').forEach(input => {
+                input.addEventListener('input', () => {
+                    if (button.dataset.confirming === 'true') {
+                        button.dataset.confirming = 'false';
+                        button.textContent =
+                            button.dataset.originalLabel;
+
+                        button.classList.remove('confirm-action');
+                    }
+                });
+            });
+        });
+
     if (renewBtn) {
-        const lastRenewedOn =
-            renewBtn.dataset.lastRenewedOn || '';
-
-        const patronId =
-            renewBtn.dataset.patronId || '';
-
-        renewBtn.addEventListener('click', async () => {
-            if (lastRenewedOn === localToday()) {
+        renewBtn.addEventListener('click', () => {
+            if (renewBtn.dataset.lastRenewedOn === localToday()) {
                 setStatus(
                     'Membership already renewed today. No changes made.'
                 );
@@ -47,94 +97,140 @@
                 return;
             }
 
-            if (!patronId) {
-                setStatus('Missing patron ID.', true);
-                return;
-            }
+            confirmAction(
+                renewBtn,
+                'Confirm renewal',
+                async () => {
+                    renewBtn.disabled = true;
 
-            renewBtn.disabled = true;
+                    setStatus('Renewing membership...');
 
-            setStatus('Renewing membership…');
+                    try {
+                        const response = await fetch(
+                            'process-patron-action.php',
+                            {
+                                method: 'POST',
+                                credentials: 'same-origin',
+                                headers: {
+                                    'Content-Type': 'application/json'
+                                },
+                                body: JSON.stringify({
+                                    action: 'renew_membership',
+                                    patron_id: Number(
+                                        renewBtn.dataset.patronId
+                                    ),
+                                    months: 24
+                                })
+                            }
+                        );
 
-            try {
-                const response = await fetch(
-                    'process-patron-action.php',
-                    {
-                        method: 'POST',
-                        credentials: 'same-origin',
-                        headers: {
-                            'Content-Type': 'application/json'
-                        },
-                        body: JSON.stringify({
-                            action: 'renew_membership',
-                            patron_id: Number(patronId),
-                            months: 24
-                        })
+                        const data = await response.json();
+
+                        if (!response.ok || !data.ok) {
+                            throw new Error(
+                                data.error ||
+                                'Membership renewal failed.'
+                            );
+                        }
+
+                        if (data.already_renewed) {
+                            setStatus(
+                                'Membership already renewed today.'
+                            );
+                        } else {
+                            setStatus(
+                                `Membership now expires ${data.new_expiration}.`
+                            );
+
+                            setTimeout(() => {
+                                location.reload();
+                            }, 700);
+
+                            return;
+                        }
+
+                    } catch (error) {
+                        setStatus(error.message, true);
                     }
-                );
 
-                const data = await response.json();
-
-                if (!response.ok || !data.ok) {
-                    throw new Error(
-                        data.error || 'Membership renewal failed.'
-                    );
+                    renewBtn.disabled = false;
+                    renewBtn.classList.remove('confirm-action');
                 }
-
-                if (data.already_renewed) {
-                    setStatus(
-                        'Membership already renewed today. No changes made.'
-                    );
-                } else {
-                    setStatus(
-                        `Membership now expires ${data.new_expiration}.`
-                    );
-
-                    setTimeout(() => {
-                        window.location.reload();
-                    }, 1000);
-
-                    return;
-                }
-
-            } catch (error) {
-                setStatus(error.message, true);
-            }
-
-            renewBtn.disabled = false;
+            );
         });
     }
 
-    const panel = document.getElementById('patron-circulation');
+    const panel = $('patron-circulation');
 
     if (!panel) return;
 
-    const message = document.getElementById(
-        'patron-circulation-message'
-    );
+    const message = $('patron-circulation-message');
+    const form = $('patron-reservation-form');
+    const patronID = panel.dataset.patronId;
 
-    const form = document.getElementById(
-        'patron-reservation-form'
-    );
+    const noticeKey =
+        'patron-circulation-notice-' + patronID;
 
     let busy = false;
 
-    function showMessage(text, error = false) {
-        if (!message) return;
+    function showMessage(text, error = false, button = null) {
+        let target = message;
 
-        message.textContent = text;
+        if (button) {
+            const section = button.closest('section');
 
-        message.classList.toggle(
-            'is-error',
-            error
-        );
+            if (section) {
+                target = section.querySelector(
+                    '.local-operation-message'
+                );
+
+                if (!target) {
+                    target = document.createElement('p');
+
+                    target.className =
+                        'patron-message local-operation-message';
+
+                    target.setAttribute('role', 'status');
+
+                    section.appendChild(target);
+                }
+            }
+        }
+
+        if (!target) return;
+
+        target.textContent = text;
+        target.hidden = !text;
+
+        target.classList.toggle('is-error', error);
     }
 
     function reloadPatron() {
         location.assign(
             'patron.php?q=' +
-            encodeURIComponent(panel.dataset.patronId)
+            encodeURIComponent(patronID)
         );
+    }
+
+    function saveNotice(text, error) {
+        sessionStorage.setItem(
+            noticeKey,
+            JSON.stringify({ text, error })
+        );
+    }
+
+    const savedNotice = sessionStorage.getItem(noticeKey);
+
+    if (savedNotice) {
+        sessionStorage.removeItem(noticeKey);
+
+        try {
+            const notice = JSON.parse(savedNotice);
+
+            showMessage(notice.text, notice.error);
+        } catch {
+            showMessage(savedNotice, true);
+        }
     }
 
     async function run(url, data, button) {
@@ -143,7 +239,7 @@
         busy = true;
         button.disabled = true;
 
-        showMessage('Processing…');
+        showMessage('Processing...', false, button);
 
         try {
             const response = await fetch(url, {
@@ -158,20 +254,18 @@
                 const errorMessage =
                     result.error || 'Operation failed.';
 
-                showMessage(errorMessage, true);
-
                 if (
                     url === 'script/renewItem.php' &&
-                    errorMessage.startsWith(
-                        'Overdue item cannot be renewed.'
+                    (
+                        errorMessage.startsWith(
+                            'Overdue item cannot be renewed.'
+                        ) ||
+                        errorMessage.startsWith(
+                            'Renewal denied. Outstanding fines:'
+                        )
                     )
                 ) {
-                    sessionStorage.setItem(
-                        'patron-circulation-notice-' +
-                        panel.dataset.patronId,
-                        errorMessage
-                    );
-
+                    saveNotice(errorMessage, true);
                     reloadPatron();
 
                     return;
@@ -180,42 +274,36 @@
                 throw new Error(errorMessage);
             }
 
-            showMessage(
-                result.message || 'Completed.'
+            saveNotice(
+                result.message || 'Completed successfully.',
+                false
             );
 
-            setTimeout(reloadPatron, 800);
+            reloadPatron();
 
         } catch (error) {
-            showMessage(error.message, true);
+            showMessage(error.message, true, button);
 
             busy = false;
             button.disabled = false;
+            button.classList.remove('confirm-action');
         }
-    }
-
-    const noticeKey =
-        'patron-circulation-notice-' +
-        panel.dataset.patronId;
-
-    const savedNotice =
-        sessionStorage.getItem(noticeKey);
-
-    if (savedNotice) {
-        showMessage(savedNotice, true);
-        sessionStorage.removeItem(noticeKey);
     }
 
     document.querySelectorAll('[data-renew-copy]')
         .forEach(button => {
             button.addEventListener('click', () => {
-                run(
-                    'script/renewItem.php',
-                    new URLSearchParams({
-                        itemCopyID: button.dataset.renewCopy,
-                        patronID: panel.dataset.patronId
-                    }),
-                    button
+                confirmAction(
+                    button,
+                    'Confirm renewal',
+                    () => run(
+                        'script/renewItem.php',
+                        new URLSearchParams({
+                            itemCopyID: button.dataset.renewCopy,
+                            patronID
+                        }),
+                        button
+                    )
                 );
             });
         });
@@ -223,17 +311,17 @@
     panel.querySelectorAll('[data-cancel-hold]')
         .forEach(button => {
             button.addEventListener('click', () => {
-                if (!confirm('Cancel this reservation?')) {
-                    return;
-                }
-
-                run(
-                    'script/reservations.php',
-                    new URLSearchParams({
-                        action: 'cancel',
-                        reservationID: button.dataset.cancelHold
-                    }),
-                    button
+                confirmAction(
+                    button,
+                    'Confirm cancellation',
+                    () => run(
+                        'script/reservations.php',
+                        new URLSearchParams({
+                            action: 'cancel',
+                            reservationID: button.dataset.cancelHold
+                        }),
+                        button
+                    )
                 );
             });
         });

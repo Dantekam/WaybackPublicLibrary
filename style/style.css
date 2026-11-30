@@ -2714,3 +2714,74 @@ table button {
         width: 100%;
     }
 }
+
+.wpl-form-grid {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 16px;
+    margin: 16px 0;
+}
+
+.wpl-form-grid label {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    min-width: 0;
+}
+
+.wpl-form-grid input,
+.wpl-form-grid select {
+    width: 100%;
+    box-sizing: border-box;
+}
+
+.page-container > .lookup-card {
+    margin-bottom: 20px;
+}
+
+.page-container [hidden] {
+    display: none !important;
+}
+
+button.confirm-action {
+    background: #946629;
+    border-color: #946629;
+    color: #fff;
+}
+
+#checkoutCapacity {
+    font-weight: 600;
+    margin: 12px 0;
+}
+
+#checkoutConfirmation {
+    margin-top: 16px;
+    padding: 16px;
+    border: 1px solid #a8b5a4;
+    border-radius: 8px;
+}
+
+#checkoutQueue button {
+    min-width: 36px;
+    padding: 7px 10px;
+}
+
+#roomReservationRows td {
+    vertical-align: middle;
+}
+
+.local-operation-message {
+    margin-top: 12px;
+}
+
+@media (max-width: 900px) {
+    .wpl-form-grid {
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+    }
+}
+
+@media (max-width: 600px) {
+    .wpl-form-grid {
+        grid-template-columns: 1fr;
+    }
+}

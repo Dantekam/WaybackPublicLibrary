@@ -1,702 +1,504 @@
 (() => {
-  'use strict';
+    'use strict';
 
-  const $ = (selector, root = document) =>
-    root ? root.querySelector(selector) : null;
+    const $ = id => document.getElementById(id);
 
-  function setField(box, field, value) {
-    const element = $(`[data-field="${field}"]`, box);
-    if (element) element.textContent = value ?? '--';
-  }
+    const queue = new Map();
 
-  function setError(box, message) {
-    const element = $('[data-field="error"]', box);
-    if (!element) return;
-    element.textContent = message || '';
-    element.hidden = !message;
-  }
+    let patron = null;
+    let busy = false;
+    let patronRequest = 0;
+    let itemRequest = 0;
 
-  async function fetchJSON(url, options = {}) {
-    const response = await fetch(url, {
-      cache: 'no-store',
-      ...options
-    });
+    const patronForm = $('patronForm');
+    const itemForm = $('itemForm');
+    const recordButton = $('recordCheckout');
+    const confirmButton = $('confirmCheckout');
 
-    const text = await response.text();
-    let data;
+    async function request(url, options = {}) {
+        const response = await fetch(url, {
+            cache: 'no-store',
+            ...options
+        });
 
-    try {
-      data = JSON.parse(text);
-    } catch (error) {
-      console.error('Invalid server response:', text);
-      throw new Error('The server returned an invalid response.');
-    }
+        const data = await response.json();
 
-    if (!data || typeof data !== 'object') {
-      throw new Error('Unexpected server response.');
-    }
-
-    return data;
-  }
-
-  const patronForm = $('#patronForm');
-  const patronResult = $('#patronResult');
-  const itemForm = $('#itemForm');
-  const itemResult = $('#itemResult');
-  const checkoutForm = $('#checkoutForm');
-  const checkoutSummary = $('.checkout-summary');
-  const confirmationCard = $('#confirmationCard');
-  const doneButton = $('#doneButton');
-
-  const checkoutsBody = $('#checkoutsBody');
-  const checkoutColumnCount =
-    checkoutsBody?.closest('table')
-      ?.querySelectorAll('thead th').length ?? 0;
-
-  if (!patronForm || !patronResult ||
-      !itemForm || !itemResult ||
-      !checkoutForm || !checkoutSummary) {
-    console.error('Checkout initialization failed.');
-    return;
-  }
-
-  const state = {
-    patron: null,
-    item: null,
-    submitting: false,
-    patronRequest: 0,
-    itemRequest: 0,
-    checkoutsRequest: 0
-  };
-
-  const submitButton = checkoutForm.querySelector(
-    'button[type="submit"], input[type="submit"]'
-  );
-
-  function clearPatronDisplay() {
-    for (const field of [
-      'name', 'expiration', 'email', 'phone_number', 'activeCheckouts',
-      'outstandingFines', 'eligibility'
-    ]) {
-      setField(patronResult, field, '--');
-    }
-  }
-
-  function clearItemDisplay() {
-    for (const field of [
-      'title', 'author',
-      'itemCopyID', 'itemType', 'status', 'branch'
-    ]) {
-      setField(itemResult, field, '--');
-    }
-  }
-
-  function showCheckoutError(message) {
-    setError(checkoutSummary, message);
-  }
-
-  function updateSummary() {
-    setField(
-      checkoutSummary,
-      'patronName',
-      state.patron ? state.patron.name : '--'
-    );
-
-    setField(
-      checkoutSummary,
-      'itemCopyID',
-      state.item ? state.item.itemCopyID : '--'
-    );
-
-    setField(
-      checkoutSummary,
-      'itemType',
-      state.item ? state.item.itemType : '--'
-    );
-
-    setField(
-      checkoutSummary, 
-      'title',
-      state.item ? state.item.title : '--'
-    );
-
-    setField(
-      checkoutSummary, 
-      'author',
-      state.item ? state.item.author : '--'
-    );
-
-    setField(
-      checkoutSummary, 
-      'branch',
-      state.item ? (state.item.branchName || state.item.branchID) : '--'
-    );
-
-    const patronInput =
-      checkoutForm.elements.namedItem('patronID');
-
-    const itemInput =
-      checkoutForm.elements.namedItem('itemCopyID');
-
-    if (patronInput) {
-      patronInput.value = state.patron
-        ? state.patron.patronID : '';
-    }
-
-    if (itemInput) {
-      itemInput.value = state.item
-        ? state.item.itemCopyID : '';
-    }
-
-    showCheckoutError('');
-  }
-
-  function setSubmitting(submitting) {
-    state.submitting = submitting;
-
-    if (submitButton) {
-      submitButton.disabled = submitting;
-      const label = submitting
-        ? 'Recording...' : 'Record Checkout';
-
-      if (submitButton.tagName === 'INPUT') {
-        submitButton.value = label;
-      } else {
-        submitButton.textContent = label;
-      }
-    }
-  }
-
-  // Current Checkouts Table
-  function showTableMessage(message) {
-    if (!checkoutsBody) return;
-
-    checkoutsBody.replaceChildren();
-
-    const row = document.createElement('tr');
-    row.className = 'empty-row';
-
-    const cell = document.createElement('td');
-    cell.colSpan = checkoutColumnCount;
-    cell.textContent = message;
-
-    row.appendChild(cell);
-    checkoutsBody.appendChild(row);
-  }
-
-  
-  function addCheckoutRow(checkout) {
-    if (!checkoutsBody) return;
-
-    const row = document.createElement('tr');
-
-    const columns = [
-      'checkoutID',
-      'patron',
-      'title',
-      'author',
-      'itemCopyID',
-      'itemType',
-      'homeBranch',
-      'checkoutDate',
-      'dueDate',
-      'renewalCount'
-    ];
-
-    for (const key of columns) {
-      const cell = document.createElement('td');
-      const value = checkout[key];
-
-      cell.textContent =
-        value === null ||
-        value === undefined ||
-        value === ''
-          ? '--'
-          : String(value);
-
-      row.appendChild(cell);
-    }
-
-    checkoutsBody.appendChild(row);
-  }
-
-  function renderCheckouts(checkouts) {
-    if (!checkoutsBody) return;
-
-    checkoutsBody.replaceChildren();
-
-    if (!Array.isArray(checkouts) ||
-        checkouts.length === 0) {
-      showTableMessage(
-        'This patron has no active checkouts.'
-      );
-      return;
-    }
-
-    for (const checkout of checkouts) {
-      addCheckoutRow(checkout);
-    }
-  }
-
-  async function loadPatronCheckouts(patronID) {
-    const requestNumber = ++state.checkoutsRequest;
-
-    if (!patronID) {
-      showTableMessage(
-        'Search for a patron to view their current checkouts.'
-      );
-      return;
-    }
-
-    showTableMessage('Loading current checkouts...');
-
-    try {
-      const data = await fetchJSON(
-        'script/getPatronCheckouts.php?patronID=' +
-        encodeURIComponent(patronID)
-      );
-
-      if (requestNumber !== state.checkoutsRequest) {
-        return;
-      }
-
-      if (!state.patron ||
-          String(state.patron.patronID) !== String(patronID)) {
-        return;
-      }
-
-      if (!data.ok || !Array.isArray(data.checkouts)) {
-        throw new Error(
-          data.error || 'Unable to load current checkouts.'
-        );
-      }
-
-      renderCheckouts(data.checkouts);
-
-    } catch (error) {
-      if (requestNumber !== state.checkoutsRequest) {
-        return;
-      }
-
-      console.error('Checkout list failed:', error);
-
-      showTableMessage(
-        'Unable to load current checkouts. Please try again.'
-      );
-    }
-  }
-
-  function clearCheckoutTable() {
-    ++state.checkoutsRequest;
-
-    showTableMessage(
-      'Search for a patron to view their current checkouts.'
-    );
-  }
-
-  // Find Patron
-  patronForm.addEventListener('submit', async (event) => {
-    event.preventDefault();
-
-    const requestNumber = ++state.patronRequest;
-
-    state.patron = null;
-    clearPatronDisplay();
-    updateSummary();
-    setError(patronResult, '');
-    clearCheckoutTable();
-
-    const input =
-      patronForm.elements.namedItem('patronID');
-
-    const patronID = input
-      ? input.value.trim() : '';
-
-    if (!patronID) {
-      setError(patronResult, 'Please enter a Patron ID.');
-      return;
-    }
-
-    try {
-      const data = await fetchJSON(
-        'script/findPatron.php?patronID=' +
-        encodeURIComponent(patronID)
-      );
-
-      if (requestNumber !== state.patronRequest) {
-        return;
-      }
-
-      if (!data.ok || !data.patron) {
-        setError(
-          patronResult,
-          data.error || 'Patron not found.'
-        );
-        return;
-      }
-
-      const patron = data.patron;
-
-      if (
-        typeof patron.activeCheckouts === 'undefined' ||
-        typeof patron.outstandingFines === 'undefined' ||
-        typeof patron.eligible !== 'boolean'
-      ) {
-        setError(
-          patronResult,
-          'Patron eligibility details are missing.'
-        );
-        return;
-      }
-
-      state.patron = patron;
-
-      setField(patronResult, 'name', patron.name);
-      setField(patronResult, 'expiration', patron.expiration);
-
-      setField(
-        patronResult,
-        'activeCheckouts',
-        `${patron.activeCheckouts} / ${patron.checkoutLimit ?? 20}`
-      );
-
-      setField(
-        patronResult,
-        'outstandingFines',
-        `$${Number(patron.outstandingFines).toFixed(2)}`
-      );
-
-      const reasons =
-        Array.isArray(patron.eligibilityReasons)
-          ? patron.eligibilityReasons : [];
-
-      setField(
-        patronResult,
-        'eligibility',
-        patron.eligible
-          ? 'Eligible'
-          : 'Ineligible — ' +
-            (reasons.join(', ') ||
-             'Patron does not meet checkout requirements')
-      );
-
-      updateSummary();
-
-      // Automatically load this patron's active loans.
-      await loadPatronCheckouts(patron.patronID);
-
-    } catch (error) {
-      if (requestNumber !== state.patronRequest) {
-        return;
-      }
-
-      console.error('Patron lookup failed:', error);
-
-      state.patron = null;
-      clearPatronDisplay();
-      updateSummary();
-      clearCheckoutTable();
-
-      setError(
-        patronResult,
-        'Unable to retrieve patron information. Please try again.'
-      );
-    }
-  });
-
-  // Find Item
-  itemForm.addEventListener('submit', async (event) => {
-    event.preventDefault();
-
-    const requestNumber = ++state.itemRequest;
-
-    state.item = null;
-    clearItemDisplay();
-    updateSummary();
-    setError(itemResult, '');
-
-    const input =
-      itemForm.elements.namedItem('itemCopyID');
-
-    const itemCopyID = input
-      ? input.value.trim() : '';
-
-    if (!itemCopyID) {
-      setError(itemResult, 'Please enter an Item Copy ID.');
-      return;
-    }
-
-    try {
-      const data = await fetchJSON(
-        'script/findItem.php?itemCopyID=' +
-        encodeURIComponent(itemCopyID)
-      );
-
-      if (requestNumber !== state.itemRequest) {
-        return;
-      }
-
-      if (!data.ok || !data.item) {
-        setError(
-          itemResult,
-          data.error || 'Item copy not found.'
-        );
-        return;
-      }
-
-      state.item = data.item;
-
-      setField(
-        itemResult, 'itemCopyID', data.item.itemCopyID
-      );
-
-      setField(
-        itemResult, 'itemType', data.item.itemType
-      );
-
-      setField(
-        itemResult, 'status', data.item.status
-      );
-
-      setField(
-        itemResult, 'title',  data.item.title
-      );
-
-      setField(
-        itemResult, 'author', data.item.author
-      );
-
-      setField(
-        itemResult, 'branch',
-        data.item.branchName || data.item.branchID
-      );
-
-      updateSummary();
-
-      if (!data.item.available) {
-        setError(
-          itemResult,
-          'This copy is not available for checkout.'
-        );
-      }
-
-    } catch (error) {
-      if (requestNumber !== state.itemRequest) {
-        return;
-      }
-
-      console.error('Item lookup failed:', error);
-
-      state.item = null;
-      clearItemDisplay();
-      updateSummary();
-
-      setError(
-        itemResult,
-        'Unable to retrieve item information. Please try again.'
-      );
-    }
-  });
-
-  // Confirmation
-  function showConfirmation(checkout) {
-    if (!confirmationCard) return;
-
-    setField(
-      confirmationCard, 'checkoutID', checkout.checkoutID
-    );
-    setField(
-      confirmationCard, 'patron', checkout.patron
-    );
-    setField(
-      confirmationCard, 'itemCopyID', checkout.itemCopyID
-    );
-    setField(
-      confirmationCard, 'checkoutDate', checkout.checkoutDate
-    );
-    setField(
-      confirmationCard, 'dueDate', checkout.dueDate
-    );
-    setField(
-      confirmationCard, 'title',  checkout.title
-    );
-    setField(
-      confirmationCard, 'author', checkout.author
-    );
-    setField(
-      confirmationCard, 'branch',
-      checkout.branchName || checkout.branchID
-    );
-
-    confirmationCard.hidden = false;
-  }
-
-  // Record Checkout
-  checkoutForm.addEventListener('submit', async (event) => {
-    event.preventDefault();
-
-    if (state.submitting) return;
-
-    showCheckoutError('');
-
-    if (!state.patron || !state.item) {
-      showCheckoutError(
-        'Please select a patron and an item first.'
-      );
-      return;
-    }
-
-    if (state.patron.expired || !state.patron.eligible) {
-      const reasons =
-        Array.isArray(state.patron.eligibilityReasons)
-          ? state.patron.eligibilityReasons : [];
-
-      showCheckoutError(
-        'Cannot check out: ' +
-        (reasons.join(', ') || 'patron is not eligible') +
-        '.'
-      );
-      return;
-    }
-
-    if (!state.item.available) {
-      showCheckoutError(
-        'Cannot check out: this item is not available.'
-      );
-      return;
-    }
-
-    const patronID = state.patron.patronID;
-    const formData = new FormData(checkoutForm);
-
-    setSubmitting(true);
-
-    let data;
-
-    try {
-      data = await fetchJSON(
-        'script/recordCheckout.php',
-        {
-          method: 'POST',
-          body: formData
+        if (!response.ok || !data.ok) {
+            throw new Error(data.error || 'Operation failed.');
         }
-      );
-    } catch (error) {
-      console.error('Checkout request failed:', error);
 
-      showCheckoutError(
-        'Unable to confirm the checkout result. ' +
-        'Check the database before trying again.'
-      );
-
-      setSubmitting(false);
-      return;
+        return data;
     }
 
-    if (!data.ok) {
-      showCheckoutError(
-        data.error || 'Checkout was denied.'
-      );
+    function message(id, text = '', error = false) {
+        const element = $(id);
 
-      setSubmitting(false);
-      return;
+        element.textContent = text;
+        element.hidden = !text;
+
+        element.classList.toggle('error', error);
+        element.classList.toggle('success', !error);
     }
 
-    if (!data.checkout) {
-      showCheckoutError(
-        'Checkout may have been recorded, but confirmation ' +
-        'details are missing. Check the database.'
-      );
+    function field(name, value) {
+        const element = $('patronResult')
+            .querySelector(`[data-field="${name}"]`);
 
-      setSubmitting(false);
-      return;
+        if (element) {
+            element.textContent = value ?? '--';
+        }
     }
 
-    const checkout = data.checkout;
+    function addRow(body, values) {
+        const row = document.createElement('tr');
 
-    // Clear the selected item to prevent a duplicate attempt.
-    ++state.itemRequest;
-    state.item = null;
-    itemForm.reset();
-    clearItemDisplay();
-    setError(itemResult, '');
+        values.forEach(value => {
+            const cell = document.createElement('td');
 
-    updateSummary();
-    setSubmitting(false);
+            cell.textContent = value ?? '--';
 
-    try {
-      showConfirmation(checkout);
+            row.appendChild(cell);
+        });
 
-      // Update the patron count and list from the database.
-      // The current patron remains selected.
-      const patronData = await fetchJSON(
-        'script/findPatron.php?patronID=' +
-        encodeURIComponent(patronID)
-      );
+        body.appendChild(row);
 
-      if (
-        patronData.ok &&
-        patronData.patron &&
-        state.patron &&
-        String(state.patron.patronID) === String(patronID)
-      ) {
-        state.patron = patronData.patron;
+        return row;
+    }
 
-        setField(
-          patronResult,
-          'activeCheckouts',
-          `${state.patron.activeCheckouts} / ${state.patron.checkoutLimit ?? 20}`
+    function emptyRow(body, count, text) {
+        body.replaceChildren();
+
+        const row = addRow(body, [text]);
+
+        row.firstChild.colSpan = count;
+    }
+
+    function hideConfirmation() {
+        $('checkoutConfirmation').hidden = true;
+    }
+
+    function renderPatron() {
+        $('patronResult').hidden = !patron;
+
+        if (!patron) return;
+
+        field('name', patron.name);
+        field('expiration', patron.expiration);
+        field('email', patron.email);
+        field('phone_number', patron.phone_number);
+
+        field(
+            'activeCheckouts',
+            `${patron.activeCheckouts} / 20`
         );
 
-        const reasons =
-          Array.isArray(state.patron.eligibilityReasons)
-            ? state.patron.eligibilityReasons : [];
-
-        setField(
-          patronResult,
-          'eligibility',
-          state.patron.eligible
-            ? 'Eligible'
-            : 'Ineligible — ' +
-              (reasons.join(', ') ||
-               'Patron does not meet checkout requirements')
+        field(
+            'outstandingFines',
+            `$${Number(patron.outstandingFines).toFixed(2)}`
         );
 
-        await loadPatronCheckouts(patronID);
-      }
-
-    } catch (error) {
-      console.error(
-        'Checkout saved, but list refresh failed:',
-        error
-      );
-
-      showTableMessage(
-        'Checkout recorded. Search for the patron again ' +
-        'to refresh current checkouts.'
-      );
+        field(
+            'eligibility',
+            patron.eligible
+                ? 'Eligible'
+                : (patron.eligibilityReasons || []).join(', ')
+        );
     }
 
-    if (confirmationCard) {
-      confirmationCard.scrollIntoView({
-        behavior: 'smooth',
-        block: 'center'
-      });
+    function renderQueue() {
+        const body = $('checkoutQueue');
+
+        body.replaceChildren();
+
+        $('selectedPatron').textContent =
+            patron ? patron.name : 'None';
+
+        const active = patron
+            ? Number(patron.activeCheckouts)
+            : 0;
+
+        const total = active + queue.size;
+
+        $('checkoutCapacity').textContent = patron
+            ? `${active} active + ${queue.size} queued = ${total} / 20 items`
+            : 'Select a patron to begin.';
+
+        if (queue.size === 0) {
+            emptyRow(body, 6, 'No items in the checkout queue.');
+        }
+
+        for (const [id, item] of queue) {
+            const row = addRow(body, [
+                id,
+                item.title,
+                item.author,
+                item.itemType,
+                item.branchName || item.branchID
+            ]);
+
+            const cell = document.createElement('td');
+            const button = document.createElement('button');
+
+            button.type = 'button';
+            button.title = 'Remove item';
+            button.setAttribute(
+                'aria-label',
+                `Remove ${item.title}`
+            );
+
+            button.textContent = '🗑';
+            button.disabled = busy;
+
+            button.addEventListener('click', () => {
+                queue.delete(id);
+                hideConfirmation();
+                renderQueue();
+            });
+
+            cell.appendChild(button);
+            row.appendChild(cell);
+        }
+
+        $('clearQueue').disabled =
+            busy || queue.size === 0;
+
+        recordButton.disabled =
+            busy ||
+            !patron ||
+            !patron.eligible ||
+            queue.size === 0 ||
+            total > 20;
+
+        confirmButton.disabled = recordButton.disabled;
+
+        if (patron && total > 20) {
+            message(
+                'checkoutMessage',
+                `Checkout limit exceeded. Remove ${total - 20} item(s).`,
+                true
+            );
+        } else {
+            message('checkoutMessage');
+        }
     }
-  });
 
-  if (doneButton) {
-    doneButton.addEventListener('click', () => {
-      if (confirmationCard) {
-        confirmationCard.hidden = true;
-      }
+    async function loadCheckouts(id) {
+        const body = $('checkoutsBody');
 
-      window.scrollTo({
-        top: 0,
-        behavior: 'smooth'
-      });
+        try {
+            const data = await request(
+                'script/getPatronCheckouts.php?patronID=' +
+                encodeURIComponent(id)
+            );
+
+            if (!patron ||
+                Number(patron.patronID) !== Number(id)) {
+                return;
+            }
+
+            body.replaceChildren();
+
+            if (!data.checkouts.length) {
+                emptyRow(body, 10, 'No active checkouts.');
+                return;
+            }
+
+            data.checkouts.forEach(item => {
+                addRow(body, [
+                    item.checkoutID,
+                    item.patron,
+                    item.title,
+                    item.author,
+                    item.itemCopyID,
+                    item.itemType,
+                    item.homeBranch,
+                    item.checkoutDate,
+                    item.dueDate,
+                    item.renewalCount
+                ]);
+            });
+
+        } catch (error) {
+            emptyRow(body, 10, error.message);
+        }
+    }
+
+    patronForm.addEventListener('submit', async event => {
+        event.preventDefault();
+
+        if (busy) return;
+
+        const token = ++patronRequest;
+
+        ++itemRequest;
+
+        patron = null;
+        queue.clear();
+
+        hideConfirmation();
+        renderPatron();
+        renderQueue();
+
+        $('checkoutReceipt').hidden = true;
+
+        message('patronLookupMessage');
+        message('itemLookupMessage');
+
+        emptyRow(
+            $('checkoutsBody'),
+            10,
+            'Loading patron checkouts...'
+        );
+
+        try {
+            const data = await request(
+                'script/findPatron.php?patronID=' +
+                encodeURIComponent($('patronID').value)
+            );
+
+            if (token !== patronRequest) return;
+
+            patron = data.patron;
+
+            renderPatron();
+            renderQueue();
+
+            await loadCheckouts(patron.patronID);
+
+            $('itemCopyID').focus();
+
+        } catch (error) {
+            if (token !== patronRequest) return;
+
+            message(
+                'patronLookupMessage',
+                error.message,
+                true
+            );
+
+            emptyRow(
+                $('checkoutsBody'),
+                10,
+                'No patron selected.'
+            );
+        }
     });
-  }
 
-  clearCheckoutTable();
+    itemForm.addEventListener('submit', async event => {
+        event.preventDefault();
+
+        if (busy) return;
+
+        if (!patron) {
+            message(
+                'itemLookupMessage',
+                'Select a patron first.',
+                true
+            );
+
+            return;
+        }
+
+        const token = ++itemRequest;
+        const id = Number($('itemCopyID').value);
+
+        if (queue.has(id)) {
+            message(
+                'itemLookupMessage',
+                'This item is already in the queue.',
+                true
+            );
+
+            return;
+        }
+
+        if (queue.size >= 20) {
+            message(
+                'itemLookupMessage',
+                'The queue cannot contain more than 20 items.',
+                true
+            );
+
+            return;
+        }
+
+        try {
+            const data = await request(
+                'script/findItem.php?itemCopyID=' +
+                encodeURIComponent(id)
+            );
+
+            if (token !== itemRequest || busy) return;
+
+            const item = data.item;
+
+            if (!item.available ||
+                item.routingStatus !== 'NotApplicable') {
+                throw new Error(
+                    'This item is not available for checkout.'
+                );
+            }
+
+            queue.set(Number(item.itemCopyID), item);
+
+            hideConfirmation();
+            renderQueue();
+
+            message(
+                'itemLookupMessage',
+                `${item.title} added to the queue.`
+            );
+
+            itemForm.reset();
+            $('itemCopyID').focus();
+
+        } catch (error) {
+            if (token !== itemRequest) return;
+
+            message(
+                'itemLookupMessage',
+                error.message,
+                true
+            );
+        }
+    });
+
+    $('clearQueue').addEventListener('click', () => {
+        ++itemRequest;
+
+        queue.clear();
+
+        hideConfirmation();
+        renderQueue();
+
+        message('itemLookupMessage');
+    });
+
+    recordButton.addEventListener('click', () => {
+        if (recordButton.disabled) return;
+
+        $('confirmationText').textContent =
+            `Check out ${queue.size} item(s) to ${patron.name}?`;
+
+        $('checkoutConfirmation').hidden = false;
+    });
+
+    $('cancelCheckout').addEventListener(
+        'click',
+        hideConfirmation
+    );
+
+    confirmButton.addEventListener('click', async () => {
+        if (busy || confirmButton.disabled) return;
+
+        busy = true;
+
+        ++itemRequest;
+
+        const patronID = patron.patronID;
+        const data = new FormData();
+
+        data.append('patronID', patronID);
+
+        for (const id of queue.keys()) {
+            data.append('itemCopyIDs[]', id);
+        }
+
+        patronForm.querySelectorAll('input, button')
+            .forEach(el => el.disabled = true);
+
+        itemForm.querySelectorAll('input, button')
+            .forEach(el => el.disabled = true);
+
+        renderQueue();
+
+        let completed = false;
+
+        try {
+            const result = await request(
+                'script/recordCheckout.php',
+                {
+                    method: 'POST',
+                    body: data
+                }
+            );
+
+            completed = true;
+
+            queue.clear();
+            hideConfirmation();
+
+            patron.activeCheckouts =
+                result.activeCheckouts;
+
+            patron.eligible =
+                patron.activeCheckouts < 20 &&
+                !patron.expired &&
+                Number(patron.outstandingFines) === 0;
+
+            if (patron.activeCheckouts >= 20) {
+                patron.eligibilityReasons = [
+                    '20-item limit reached'
+                ];
+            }
+
+            const body = $('receiptRows');
+
+            body.replaceChildren();
+
+            result.checkouts.forEach(item => {
+                addRow(body, [
+                    item.checkoutID,
+                    item.itemCopyID,
+                    item.title,
+                    item.checkoutDate,
+                    item.dueDate
+                ]);
+            });
+
+            $('checkoutReceipt').hidden = false;
+
+            renderPatron();
+
+            await loadCheckouts(patronID);
+
+            busy = false;
+
+            renderQueue();
+
+            message('checkoutMessage', result.message);
+
+        } catch (error) {
+            busy = false;
+
+            hideConfirmation();
+            renderQueue();
+
+            message(
+                'checkoutMessage',
+                completed
+                    ? 'Checkout saved. Refresh the patron information.'
+                    : error.message +
+                      ' Verify current checkouts before retrying.',
+                true
+            );
+
+        } finally {
+            busy = false;
+
+            patronForm.querySelectorAll('input, button')
+                .forEach(el => el.disabled = false);
+
+            itemForm.querySelectorAll('input, button')
+                .forEach(el => el.disabled = false);
+        }
+    });
+
+    renderQueue();
+
+    emptyRow(
+        $('checkoutsBody'),
+        10,
+        'Search for a patron to view current checkouts.'
+    );
 })();

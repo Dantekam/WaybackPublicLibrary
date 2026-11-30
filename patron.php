@@ -1,3 +1,4 @@
+
 <?php
 require __DIR__ . '/script/db_connect.php';
 
@@ -38,27 +39,32 @@ if ($q !== '') {
                     WHERE (
                         p.FirstName LIKE ?
                         OR p.LastName LIKE ?
-                        OR CONCAT(p.FirstName, " ", p.LastName) LIKE ?
+                        OR CONCAT(
+                            p.FirstName, " ", p.LastName
+                        ) LIKE ?
                     )';
 
             $params = [$like, $like, $like];
 
             if ($filterFines === 'yes') {
                 $sql .= ' AND EXISTS (
-                    SELECT 1 FROM Fine f
+                    SELECT 1
+                    FROM Fine f
                     WHERE f.PatronID = p.PatronID
-                      AND f.AmountPaid < f.Amount
+                      AND COALESCE(f.AmountPaid, 0) < f.Amount
                 )';
             } elseif ($filterFines === 'no') {
                 $sql .= ' AND NOT EXISTS (
-                    SELECT 1 FROM Fine f
+                    SELECT 1
+                    FROM Fine f
                     WHERE f.PatronID = p.PatronID
-                      AND f.AmountPaid < f.Amount
+                      AND COALESCE(f.AmountPaid, 0) < f.Amount
                 )';
             }
 
             if ($filterStatus === 'active') {
-                $sql .= ' AND p.MembershipExpiration >= CURDATE()';
+                $sql .= '
+                    AND p.MembershipExpiration >= CURDATE()';
             } elseif ($filterStatus === 'expired') {
                 $sql .= ' AND (
                     p.MembershipExpiration IS NULL
@@ -66,7 +72,9 @@ if ($q !== '') {
                 )';
             }
 
-            $sql .= ' ORDER BY p.LastName, p.FirstName LIMIT 25';
+            $sql .= '
+                ORDER BY p.LastName, p.FirstName
+                LIMIT 25';
 
             $stmt = $pdo->prepare($sql);
             $stmt->execute($params);
@@ -80,31 +88,88 @@ if ($q !== '') {
                 $error = 'No patrons match those criteria.';
             }
         }
+
     } catch (Throwable $e) {
         error_log('patron search: ' . $e->getMessage());
+
         $error = 'Search failed. Please try again.';
     }
 }
 
-if ($_SERVER['REQUEST_METHOD'] === 'POST' && $patronId > 0) {
+if ($_SERVER['REQUEST_METHOD'] === 'POST' &&
+    $patronId > 0) {
+
     $action = $_POST['action'] ?? '';
 
     try {
-        if ($action === 'pay_fine') {
-            $fineId = (int)($_POST['fine_id'] ?? 0);
-            $amount = round((float)($_POST['amount'] ?? 0), 2);
+        if (!in_array(
+            $action,
+            ['pay_fine', 'pay_all_fines'],
+            true
+        )) {
+            throw new DomainException(
+                'Invalid patron action.'
+            );
+        }
 
-            $pdo->beginTransaction();
+        $pdo->beginTransaction();
+
+        $stmt = $pdo->prepare(
+            'SELECT PatronID
+             FROM Patron
+             WHERE PatronID = ?
+             FOR UPDATE'
+        );
+
+        $stmt->execute([$patronId]);
+
+        if (!$stmt->fetch()) {
+            throw new DomainException(
+                'Patron not found.'
+            );
+        }
+
+        if ($action === 'pay_fine') {
+            $rawFine = $_POST['fine_id'] ?? '';
+            $rawAmount = $_POST['amount'] ?? '';
+
+            if (!is_scalar($rawFine) ||
+                !ctype_digit((string)$rawFine) ||
+                (int)$rawFine <= 0) {
+                throw new DomainException(
+                    'Invalid fine ID.'
+                );
+            }
+
+            if (!is_scalar($rawAmount) ||
+                !preg_match(
+                    '/^\d+(?:\.\d{1,2})?$/',
+                    (string)$rawAmount
+                )) {
+                throw new DomainException(
+                    'Enter a valid payment amount.'
+                );
+            }
+
+            $fineId = (int)$rawFine;
+            $amount = round((float)$rawAmount, 2);
 
             $stmt = $pdo->prepare(
-                'SELECT FineID, Amount, AmountPaid
+                'SELECT
+                    FineID,
+                    Amount,
+                    COALESCE(AmountPaid, 0) AS AmountPaid
                  FROM Fine
                  WHERE FineID = ?
                    AND PatronID = ?
                  FOR UPDATE'
             );
 
-            $stmt->execute([$fineId, $patronId]);
+            $stmt->execute([
+                $fineId,
+                $patronId
+            ]);
+
             $fine = $stmt->fetch();
 
             if (!$fine) {
@@ -119,6 +184,12 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && $patronId > 0) {
                 2
             );
 
+            if ($remaining <= 0) {
+                throw new DomainException(
+                    'This fine has already been paid.'
+                );
+            }
+
             if ($amount <= 0 || $amount > $remaining) {
                 throw new DomainException(
                     sprintf(
@@ -128,23 +199,32 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && $patronId > 0) {
                 );
             }
 
-            $pdo->prepare(
+            $stmt = $pdo->prepare(
                 'INSERT INTO FinePayment
-                    (FineID, PaymentAmount,
-                     PaymentDateTime, PaymentMethod)
+                    (
+                        FineID,
+                        PaymentAmount,
+                        PaymentDateTime,
+                        PaymentMethod
+                    )
                  VALUES (?, ?, NOW(), ?)'
-            )->execute([
+            );
+
+            $stmt->execute([
                 $fineId,
                 $amount,
                 'Unspecified'
             ]);
 
-            $pdo->prepare(
+            $stmt = $pdo->prepare(
                 'UPDATE Fine
-                 SET AmountPaid = AmountPaid + ?,
+                 SET AmountPaid =
+                        COALESCE(AmountPaid, 0) + ?,
                      Status = ?
                  WHERE FineID = ?'
-            )->execute([
+            );
+
+            $stmt->execute([
                 $amount,
                 $amount >= $remaining
                     ? 'Resolved'
@@ -154,24 +234,36 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && $patronId > 0) {
 
             $pdo->commit();
 
-            $message = sprintf('Paid $%.2f.', $amount);
+            $message = sprintf(
+                'Payment of $%.2f recorded successfully.',
+                $amount
+            );
 
         } elseif ($action === 'pay_all_fines') {
-            $pdo->beginTransaction();
-
             $stmt = $pdo->prepare(
-                'SELECT FineID, Amount, AmountPaid
+                'SELECT
+                    FineID,
+                    Amount,
+                    COALESCE(AmountPaid, 0) AS AmountPaid
                  FROM Fine
                  WHERE PatronID = ?
-                   AND AmountPaid < Amount
+                   AND COALESCE(AmountPaid, 0) < Amount
                  ORDER BY FineID
                  FOR UPDATE'
             );
 
             $stmt->execute([$patronId]);
+
             $rows = $stmt->fetchAll();
 
+            if (!$rows) {
+                throw new DomainException(
+                    'This patron has no outstanding fines.'
+                );
+            }
+
             $total = 0.0;
+            $paidCount = 0;
 
             $update = $pdo->prepare(
                 "UPDATE Fine
@@ -182,8 +274,12 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && $patronId > 0) {
 
             $log = $pdo->prepare(
                 'INSERT INTO FinePayment
-                    (FineID, PaymentAmount,
-                     PaymentDateTime, PaymentMethod)
+                    (
+                        FineID,
+                        PaymentAmount,
+                        PaymentDateTime,
+                        PaymentMethod
+                    )
                  VALUES (?, ?, NOW(), ?)'
             );
 
@@ -194,7 +290,9 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && $patronId > 0) {
                     2
                 );
 
-                if ($remaining <= 0) continue;
+                if ($remaining <= 0) {
+                    continue;
+                }
 
                 $log->execute([
                     $row['FineID'],
@@ -202,9 +300,12 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && $patronId > 0) {
                     'Unspecified'
                 ]);
 
-                $update->execute([$row['FineID']]);
+                $update->execute([
+                    $row['FineID']
+                ]);
 
                 $total += $remaining;
+                $paidCount++;
             }
 
             $pdo->commit();
@@ -212,8 +313,21 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && $patronId > 0) {
             $message = sprintf(
                 'Collected $%.2f across %d fine(s).',
                 $total,
-                count($rows)
+                $paidCount
             );
+        }
+
+        if ($message !== '') {
+            header(
+                'Location: patron.php?q=' .
+                $patronId .
+                '&notice=' .
+                rawurlencode($message),
+                true,
+                303
+            );
+
+            exit;
         }
 
     } catch (DomainException $e) {
@@ -238,16 +352,20 @@ if ($patronId > 0) {
     try {
         $stmt = $pdo->prepare(
             'SELECT
-                PatronID,
-                FirstName,
-                LastName,
-                MembershipExpiration,
-                MembershipRenewalCount,
-                MembershipLastRenewedOn,
-                HomeBranchID,
-                email
-             FROM Patron
-             WHERE PatronID = ?'
+                p.PatronID,
+                p.FirstName,
+                p.LastName,
+                p.MembershipExpiration,
+                p.MembershipRenewalCount,
+                p.MembershipLastRenewedOn,
+                p.HomeBranchID,
+                p.email,
+                p.phone_number,
+                b.BranchName AS HomeBranchName
+             FROM Patron p
+             LEFT JOIN Branch b
+                ON b.BranchID = p.HomeBranchID
+             WHERE p.PatronID = ?'
         );
 
         $stmt->execute([$patronId]);
@@ -257,11 +375,14 @@ if ($patronId > 0) {
         if (!$patron) {
             $error = 'No patron with that ID.';
         } else {
+            $homeName =
+                $patron['HomeBranchName'] ?: 'Unassigned';
+
             $stmt = $pdo->prepare(
                 'SELECT
                     f.FineID,
                     f.Amount,
-                    f.AmountPaid,
+                    COALESCE(f.AmountPaid, 0) AS AmountPaid,
                     COALESCE(
                         i.Title,
                         ic.Title,
@@ -302,23 +423,27 @@ if ($patronId > 0) {
                     c.ItemCopyID,
                     c.CheckOutDate,
                     c.DueDate,
-                    COALESCE(c.RenewalCount, 0) AS RenewalCount,
+                    COALESCE(
+                        c.RenewalCount, 0
+                    ) AS RenewalCount,
                     COALESCE(
                         i.Title,
                         ic.Title,
                         "Untitled item"
                     ) AS item_title
                  FROM CheckOut c
-                 JOIN Item_Copy ic
+                 LEFT JOIN Item_Copy ic
                     ON ic.ItemCopyID = c.ItemCopyID
                  LEFT JOIN ITEM i
                     ON i.ItemID = ic.ItemID
                  WHERE c.PatronID = ?
                    AND c.ReturnDate IS NULL
-                 ORDER BY c.DueDate ASC'
+                 ORDER BY c.DueDate ASC,
+                          c.CheckOutID ASC'
             );
 
             $stmt->execute([$patronId]);
+
             $checkouts = $stmt->fetchAll();
 
             $branches = $pdo->query(
@@ -327,19 +452,15 @@ if ($patronId > 0) {
                  ORDER BY BranchName'
             )->fetchAll();
 
-            foreach ($branches as $branch) {
-                if ((int)$branch['BranchID'] ===
-                    (int)$patron['HomeBranchID']) {
-                    $homeName = $branch['BranchName'];
-                    break;
-                }
-            }
-
             $stmt = $pdo->prepare(
                 "SELECT
                     r.ReservationID,
                     r.ItemCopyID,
                     r.Status,
+                    r.PickupBranchID,
+                    r.ReservationDateTime,
+                    r.ReadyForPickupDateTime,
+                    r.ExpirationDateTime,
                     COALESCE(i.Title, ic.Title) AS title,
                     b.BranchName
                  FROM Reservation r
@@ -355,6 +476,7 @@ if ($patronId > 0) {
             );
 
             $stmt->execute([$patronId]);
+
             $holds = $stmt->fetchAll();
         }
 
@@ -383,42 +505,71 @@ $openFines = array_values(
 
 $expired = $patron && (
     !$patron['MembershipExpiration'] ||
-    substr($patron['MembershipExpiration'], 0, 10) < date('Y-m-d')
+    substr(
+        $patron['MembershipExpiration'],
+        0,
+        10
+    ) < date('Y-m-d')
 );
+
+if ($message === '' &&
+    isset($_GET['notice']) &&
+    is_string($_GET['notice'])) {
+
+    $notice = $_GET['notice'];
+
+    if (preg_match(
+        '/^(Payment of \$\d+\.\d{2} recorded successfully\.|Collected \$\d+\.\d{2} across \d+ fine\(s\)\.)$/',
+        $notice
+    )) {
+        $message = $notice;
+    }
+}
 ?>
 <!DOCTYPE html>
 <html lang="en">
 <head>
     <meta charset="UTF-8">
     <meta name="viewport"
-          content="width=device-width, initial-scale=1">
-    <title>Patron Management - Wayback Public Library</title>
+          content="width=device-width, initial-scale=1.0">
+
+    <title>Wayback Public Library - Patron Management</title>
+
     <link rel="stylesheet" href="style/style.css">
 </head>
+
 <body>
 
 <header class="site-header">
     <h1>Wayback Public Library</h1>
     <h4>Patron Management</h4>
+
     <?php require __DIR__ . '/includes/navigation.php'; ?>
 </header>
 
 <main class="page-container patron-page">
 
     <section class="patron-search-panel">
+
         <div class="patron-panel-heading">
             <div>
-                <p class="dashboard-eyebrow">SEARCH</p>
+                <p class="dashboard-eyebrow">
+                    PATRON MANAGEMENT
+                </p>
+
                 <h2>Find a patron</h2>
             </div>
         </div>
 
         <form class="patron-search-form"
-              id="patron-search-form"
-              method="get">
+              method="get"
+              action="patron.php">
 
             <div>
-                <label for="q">Patron ID or name</label>
+                <label for="q">
+                    Patron ID or name
+                </label>
+
                 <input id="q"
                        name="q"
                        type="text"
@@ -429,77 +580,109 @@ $expired = $patron && (
 
             <div>
                 <label for="fines">Fines</label>
+
                 <select id="fines" name="fines">
+
                     <option value=""
                         <?= $filterFines === '' ? 'selected' : '' ?>>
                         All patrons
                     </option>
+
                     <option value="yes"
                         <?= $filterFines === 'yes' ? 'selected' : '' ?>>
                         Has unpaid fines
                     </option>
+
                     <option value="no"
                         <?= $filterFines === 'no' ? 'selected' : '' ?>>
                         No unpaid fines
                     </option>
+
                 </select>
             </div>
 
             <div>
-                <label for="status">Membership</label>
+                <label for="status">
+                    Membership
+                </label>
+
                 <select id="status" name="status">
+
                     <option value=""
                         <?= $filterStatus === '' ? 'selected' : '' ?>>
                         All memberships
                     </option>
+
                     <option value="active"
                         <?= $filterStatus === 'active' ? 'selected' : '' ?>>
                         Active only
                     </option>
+
                     <option value="expired"
                         <?= $filterStatus === 'expired' ? 'selected' : '' ?>>
                         Expired only
                     </option>
+
                 </select>
             </div>
 
-            <button type="submit">Search</button>
+            <button type="submit">
+                Search
+            </button>
+
         </form>
 
         <?php if ($message): ?>
+
             <p class="patron-message" role="status">
                 <?= $esc($message) ?>
             </p>
+
         <?php endif; ?>
 
         <?php if ($error): ?>
+
             <p class="patron-message is-error" role="alert">
                 <?= $esc($error) ?>
             </p>
+
         <?php elseif ($q === ''): ?>
+
             <p class="patron-message" role="status">
                 Enter a Patron ID or name to view the record.
             </p>
+
         <?php endif; ?>
+
     </section>
 
     <?php if ($matches): ?>
+
     <section class="patron-record">
+
         <div class="patron-record-heading">
+
             <div>
-                <p class="dashboard-eyebrow">SEARCH RESULTS</p>
+                <p class="dashboard-eyebrow">
+                    SEARCH RESULTS
+                </p>
+
                 <h2>
                     <?= count($matches) ?> patrons match
                     &ldquo;<?= $esc($q) ?>&rdquo;
                 </h2>
+
                 <p class="patron-id-line">
                     Select a patron to open their record.
                 </p>
             </div>
+
         </div>
 
         <div class="patron-table-wrap">
+
             <table class="patron-table">
+
                 <thead>
                     <tr>
                         <th>Patron ID</th>
@@ -508,41 +691,63 @@ $expired = $patron && (
                         <th>Action</th>
                     </tr>
                 </thead>
+
                 <tbody>
+
                     <?php foreach ($matches as $match): ?>
+
                     <tr>
-                        <td><?= (int)$match['PatronID'] ?></td>
+
+                        <td>
+                            <?= (int)$match['PatronID'] ?>
+                        </td>
+
                         <td>
                             <?= $esc(
                                 $match['FirstName'] . ' ' .
                                 $match['LastName']
                             ) ?>
                         </td>
+
                         <td>
                             <?= $esc(
-                                $match['MembershipExpiration'] ?: '—'
+                                $match['MembershipExpiration']
+                                    ?: '—'
                             ) ?>
                         </td>
+
                         <td>
                             <a class="patron-action-button"
                                href="patron.php?q=<?= (int)$match['PatronID'] ?>">
                                 View patron
                             </a>
                         </td>
+
                     </tr>
+
                     <?php endforeach; ?>
+
                 </tbody>
+
             </table>
+
         </div>
+
     </section>
+
     <?php endif; ?>
 
     <?php if ($patron): ?>
+
     <section class="patron-record">
 
         <div class="patron-record-heading">
+
             <div>
-                <p class="dashboard-eyebrow">PATRON RECORD</p>
+
+                <p class="dashboard-eyebrow">
+                    PATRON RECORD
+                </p>
 
                 <h2>
                     <?= $esc(
@@ -560,69 +765,130 @@ $expired = $patron && (
 
                 <p class="patron-id-line">
                     Email:
-                    <?= $esc($patron['email'] ?: 'Not recorded') ?>
+                    <?= $esc(
+                        $patron['email'] ?: 'Not recorded'
+                    ) ?>
                 </p>
+
+                <p class="patron-id-line">
+                    Phone:
+                    <?= $esc(
+                        $patron['phone_number'] ?: 'Not recorded'
+                    ) ?>
+                </p>
+
             </div>
 
             <span class="patron-status<?= $expired ? ' is-blocked' : '' ?>">
                 <?= $expired ? 'Expired' : 'Active' ?>
             </span>
+
         </div>
 
         <div class="patron-summary-grid">
 
             <article class="patron-summary-item">
+
                 <p>Membership</p>
-                <strong><?= $expired ? 'Expired' : 'Active' ?></strong>
+
+                <strong>
+                    <?= $expired ? 'Expired' : 'Active' ?>
+                </strong>
+
                 <small>
                     Expires
-                    <?= $esc($patron['MembershipExpiration'] ?: '—') ?>
+                    <?= $esc(
+                        $patron['MembershipExpiration'] ?: '—'
+                    ) ?>
                 </small>
+
             </article>
 
             <article class="patron-summary-item">
+
                 <p>Active checkouts</p>
-                <strong><?= count($checkouts) ?> / 20</strong>
-                <small>Items currently on loan</small>
+
+                <strong>
+                    <?= count($checkouts) ?> / 20
+                </strong>
+
+                <small>
+                    Items currently on loan
+                </small>
+
             </article>
 
             <article class="patron-summary-item">
+
                 <p>Outstanding fines</p>
+
                 <strong<?= $totalBalance > 0 ? ' class="is-error"' : '' ?>>
                     $<?= number_format($totalBalance, 2) ?>
                 </strong>
+
                 <small>Unpaid balance</small>
+
             </article>
 
         </div>
 
         <?php if ($totalBalance > 0): ?>
+
             <p class="patron-message is-error">
                 Checkout and item renewal are restricted until
                 outstanding fines are paid.
             </p>
+
+        <?php endif; ?>
+
+        <?php if ($expired): ?>
+
+            <p class="patron-message is-error">
+                This patron's membership has expired.
+                Renew the membership before borrowing items.
+            </p>
+
+        <?php endif; ?>
+
+        <?php if (count($checkouts) >= 20): ?>
+
+            <p class="patron-message is-error">
+                This patron has reached or exceeded the
+                20-item checkout limit.
+            </p>
+
         <?php endif; ?>
 
         <section class="patron-loans-section">
+
             <div class="patron-panel-heading">
+
                 <div>
-                    <p class="dashboard-eyebrow">CIRCULATION</p>
+                    <p class="dashboard-eyebrow">
+                        CIRCULATION
+                    </p>
+
                     <h2>Active checkouts</h2>
                 </div>
 
                 <span class="patron-loan-count">
                     <?= count($checkouts) ?> / 20 items
                 </span>
+
             </div>
 
             <?php if (!$checkouts): ?>
+
                 <p class="patron-empty">
                     This patron has no active checkouts.
                 </p>
+
             <?php else: ?>
 
                 <div class="patron-table-wrap">
+
                     <table class="patron-table">
+
                         <thead>
                             <tr>
                                 <th>Item</th>
@@ -635,12 +901,17 @@ $expired = $patron && (
                         </thead>
 
                         <tbody>
+
                         <?php foreach ($checkouts as $checkout): ?>
 
                             <?php
-                            $overdue = $checkout['DueDate'] &&
-                                substr($checkout['DueDate'], 0, 10)
-                                < date('Y-m-d');
+                            $overdue =
+                                $checkout['DueDate'] &&
+                                substr(
+                                    $checkout['DueDate'],
+                                    0,
+                                    10
+                                ) < date('Y-m-d');
 
                             $renewDisabled =
                                 !$checkout['DueDate'] ||
@@ -649,12 +920,30 @@ $expired = $patron && (
                                     $totalBalance > 0 ||
                                     (int)$checkout['RenewalCount'] >= 2
                                 ));
+
+                            $renewReason = '';
+
+                            if (!$checkout['DueDate']) {
+                                $renewReason = 'Missing due date';
+                            } elseif (!$overdue && $expired) {
+                                $renewReason = 'Membership expired';
+                            } elseif (!$overdue && $totalBalance > 0) {
+                                $renewReason = 'Outstanding fines';
+                            } elseif (!$overdue &&
+                                      (int)$checkout['RenewalCount'] >= 2) {
+                                $renewReason = 'Renewal limit reached';
+                            }
                             ?>
 
                             <tr>
-                                <td><?= $esc($checkout['item_title']) ?></td>
 
-                                <td><?= (int)$checkout['ItemCopyID'] ?></td>
+                                <td>
+                                    <?= $esc($checkout['item_title']) ?>
+                                </td>
+
+                                <td>
+                                    <?= (int)$checkout['ItemCopyID'] ?>
+                                </td>
 
                                 <td>
                                     <?= $esc(
@@ -663,40 +952,58 @@ $expired = $patron && (
                                 </td>
 
                                 <td>
+
                                     <span<?= $overdue ? ' class="is-error"' : '' ?>>
+
                                         <?= $esc(
                                             $checkout['DueDate'] ?: '—'
                                         ) ?>
+
                                     </span>
 
                                     <?php if ($overdue): ?>
+
                                         <small class="is-error">
                                             Overdue
                                         </small>
+
                                     <?php endif; ?>
+
                                 </td>
 
                                 <td>
-                                    <?= (int)$checkout['RenewalCount'] ?> / 2
+                                    <?= (int)$checkout['RenewalCount'] ?>
+                                    / 2
                                 </td>
 
                                 <td>
+
                                     <button
                                         type="button"
                                         class="patron-action-button"
                                         data-renew-copy="<?= (int)$checkout['ItemCopyID'] ?>"
+                                        data-checkout-id="<?= (int)$checkout['CheckOutID'] ?>"
+                                        title="<?= $esc($renewReason) ?>"
                                         <?= $renewDisabled ? 'disabled' : '' ?>>
+
                                         Renew
+
                                     </button>
+
                                 </td>
+
                             </tr>
 
                         <?php endforeach; ?>
+
                         </tbody>
+
                     </table>
+
                 </div>
 
             <?php endif; ?>
+
         </section>
 
         <section class="patron-loans-section"
@@ -704,58 +1011,104 @@ $expired = $patron && (
                  data-patron-id="<?= $patronId ?>">
 
             <div class="patron-panel-heading">
+
                 <div>
-                    <p class="dashboard-eyebrow">RESERVATIONS</p>
-                    <h2>Active reservations</h2>
+
+                    <p class="dashboard-eyebrow">
+                        RESERVATIONS
+                    </p>
+
+                    <h2>Active item reservations</h2>
+
                 </div>
+
+                <span class="patron-loan-count">
+                    <?= count($holds) ?> active
+                </span>
+
             </div>
 
             <?php if (!$holds): ?>
+
                 <p class="patron-empty">
-                    This patron has no active reservations.
+                    This patron has no active item reservations.
                 </p>
+
             <?php else: ?>
 
                 <div class="patron-table-wrap">
+
                     <table class="patron-table">
+
                         <thead>
                             <tr>
                                 <th>Item</th>
                                 <th>Copy ID</th>
                                 <th>Pickup branch</th>
                                 <th>Status</th>
+                                <th>Pickup deadline</th>
                                 <th>Action</th>
                             </tr>
                         </thead>
 
                         <tbody>
+
                         <?php foreach ($holds as $hold): ?>
+
                             <tr>
-                                <td><?= $esc($hold['title']) ?></td>
-                                <td><?= (int)$hold['ItemCopyID'] ?></td>
+
+                                <td>
+                                    <?= $esc($hold['title']) ?>
+                                </td>
+
+                                <td>
+                                    <?= (int)$hold['ItemCopyID'] ?>
+                                </td>
+
                                 <td>
                                     <?= $esc(
-                                        $hold['BranchName'] ?: 'Unassigned'
+                                        $hold['BranchName']
+                                            ?: 'Unassigned'
                                     ) ?>
                                 </td>
-                                <td><?= $esc($hold['Status']) ?></td>
+
                                 <td>
+                                    <?= $esc($hold['Status']) ?>
+                                </td>
+
+                                <td>
+                                    <?= $esc(
+                                        $hold['ExpirationDateTime']
+                                            ?: '—'
+                                    ) ?>
+                                </td>
+
+                                <td>
+
                                     <button
                                         type="button"
                                         class="patron-action-button"
                                         data-cancel-hold="<?= (int)$hold['ReservationID'] ?>">
+
                                         Cancel
+
                                     </button>
+
                                 </td>
+
                             </tr>
+
                         <?php endforeach; ?>
+
                         </tbody>
+
                     </table>
+
                 </div>
 
             <?php endif; ?>
 
-            <h3>Create reservation</h3>
+            <h3>Create item reservation</h3>
 
             <form id="patron-reservation-form"
                   class="patron-search-form">
@@ -765,31 +1118,51 @@ $expired = $patron && (
                        value="<?= $patronId ?>">
 
                 <label>
+
                     Item Copy ID
+
                     <input type="number"
                            name="itemCopyID"
                            min="1"
                            required>
+
                 </label>
 
                 <label>
+
                     Pickup branch
-                    <select name="pickupBranchID">
+
+                    <select name="pickupBranchID"
+                        <?= !$patron['HomeBranchID'] ? 'required' : '' ?>>
+
                         <option value="">
-                            Home branch (<?= $esc($homeName) ?>)
+
+                            <?= $patron['HomeBranchID']
+                                ? 'Home branch (' .
+                                  $esc($homeName) . ')'
+                                : 'Select pickup branch' ?>
+
                         </option>
 
                         <?php foreach ($branches as $branch): ?>
+
                             <option value="<?= (int)$branch['BranchID'] ?>">
+
                                 <?= $esc($branch['BranchName']) ?>
+
                             </option>
+
                         <?php endforeach; ?>
+
                     </select>
+
                 </label>
 
                 <button type="submit"
                     <?= $expired ? 'disabled' : '' ?>>
+
                     Create reservation
+
                 </button>
 
             </form>
@@ -804,23 +1177,35 @@ $expired = $patron && (
         <section class="patron-loans-section">
 
             <div class="patron-panel-heading">
+
                 <div>
-                    <p class="dashboard-eyebrow">FINES</p>
+
+                    <p class="dashboard-eyebrow">
+                        FINES
+                    </p>
+
                     <h2>Outstanding fines</h2>
+
                 </div>
 
                 <span class="patron-loan-count">
+
                     $<?= number_format($totalBalance, 2) ?>
+
                 </span>
+
             </div>
 
             <?php if (!$openFines): ?>
+
                 <p class="patron-empty">
                     This patron has no outstanding fines.
                 </p>
+
             <?php else: ?>
 
                 <div class="patron-table-wrap">
+
                     <table class="patron-table">
 
                         <thead>
@@ -834,28 +1219,40 @@ $expired = $patron && (
                         </thead>
 
                         <tbody>
+
                         <?php foreach ($openFines as $fine): ?>
+
                             <tr>
-                                <td><?= $esc($fine['item']) ?></td>
 
                                 <td>
-                                    $<?= number_format($fine['assessed'], 2) ?>
+                                    <?= $esc($fine['item']) ?>
                                 </td>
 
                                 <td>
-                                    $<?= number_format($fine['paid'], 2) ?>
+                                    $<?= number_format(
+                                        $fine['assessed'], 2
+                                    ) ?>
                                 </td>
 
                                 <td>
-                                    $<?= number_format($fine['balance'], 2) ?>
+                                    $<?= number_format(
+                                        $fine['paid'], 2
+                                    ) ?>
                                 </td>
 
                                 <td>
+                                    $<?= number_format(
+                                        $fine['balance'], 2
+                                    ) ?>
+                                </td>
+
+                                <td>
+
                                     <form
                                         method="post"
                                         action="patron.php?q=<?= $patronId ?>"
                                         class="patron-inline-form"
-                                        onsubmit="return confirm('Record this fine payment?')">
+                                        data-confirm-payment="Confirm payment">
 
                                         <input type="hidden"
                                                name="action"
@@ -865,33 +1262,53 @@ $expired = $patron && (
                                                name="fine_id"
                                                value="<?= $fine['id'] ?>">
 
-                                        <input type="number"
-                                               name="amount"
-                                               min="0.01"
-                                               max="<?= number_format($fine['balance'], 2, '.', '') ?>"
-                                               step="0.01"
-                                               value="<?= number_format($fine['balance'], 2, '.', '') ?>"
-                                               aria-label="Payment amount"
-                                               required>
+                                        <input
+                                            type="number"
+                                            name="amount"
+                                            min="0.01"
+                                            max="<?= number_format(
+                                                $fine['balance'],
+                                                2,
+                                                '.',
+                                                ''
+                                            ) ?>"
+                                            step="0.01"
+                                            value="<?= number_format(
+                                                $fine['balance'],
+                                                2,
+                                                '.',
+                                                ''
+                                            ) ?>"
+                                            aria-label="Payment amount"
+                                            required>
 
-                                        <button type="submit"
-                                                class="patron-action-button">
+                                        <button
+                                            type="submit"
+                                            class="patron-action-button">
+
                                             Pay fine
+
                                         </button>
+
                                     </form>
+
                                 </td>
+
                             </tr>
+
                         <?php endforeach; ?>
+
                         </tbody>
 
                     </table>
+
                 </div>
 
                 <form
                     method="post"
                     action="patron.php?q=<?= $patronId ?>"
                     class="patron-form-actions"
-                    onsubmit="return confirm('Mark all fines as paid in full?')">
+                    data-confirm-payment="Confirm all payments">
 
                     <input type="hidden"
                            name="action"
@@ -899,8 +1316,10 @@ $expired = $patron && (
 
                     <button type="submit"
                             class="patron-action-button">
+
                         Pay all fines
                         ($<?= number_format($totalBalance, 2) ?>)
+
                     </button>
 
                 </form>
@@ -912,25 +1331,39 @@ $expired = $patron && (
         <section class="patron-loans-section">
 
             <div class="patron-panel-heading">
+
                 <div>
-                    <p class="dashboard-eyebrow">MEMBERSHIP</p>
+
+                    <p class="dashboard-eyebrow">
+                        MEMBERSHIP
+                    </p>
+
                     <h2>Membership actions</h2>
+
                 </div>
 
                 <span class="patron-loan-count">
+
                     Renewed
                     <?= (int)$patron['MembershipRenewalCount'] ?>
                     time(s)
+
                 </span>
+
             </div>
 
             <p>
+
                 Current expiration:
+
                 <strong>
+
                     <?= $esc(
                         $patron['MembershipExpiration'] ?: '—'
                     ) ?>
+
                 </strong>
+
             </p>
 
             <form class="patron-membership-actions"
@@ -971,13 +1404,14 @@ $expired = $patron && (
         </section>
 
     </section>
+
     <?php endif; ?>
 
 </main>
 
 <footer class="site-footer" aria-hidden="true"></footer>
 
-<script src="js/patron.js"></script>
+<script src="js/patron.js?v=20261130-4"></script>
 
 </body>
 </html>
