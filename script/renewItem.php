@@ -1,8 +1,11 @@
 <?php
 header('Content-Type: application/json; charset=utf-8');
-require __DIR__ . '/db_connect.php';
 
-function respond($data, $code = 200) {
+require __DIR__ . '/db_connect.php';
+require __DIR__ . '/assessOverdueFine.php';
+
+function respond($data, $code = 200)
+{
     http_response_code($code);
     echo json_encode($data);
     exit;
@@ -42,6 +45,7 @@ try {
          WHERE ic.ItemCopyID = ?
          FOR UPDATE'
     );
+
     $stmt->execute([$copyID]);
     $copy = $stmt->fetch();
 
@@ -54,17 +58,18 @@ try {
     $stmt = $pdo->prepare(
         'SELECT
             c.CheckOutID,
-            c.PatronID, p.MembershipExpiration,
+            c.PatronID,
+            p.MembershipExpiration,
             c.DueDate,
             COALESCE(c.RenewalCount, 0) AS renewalCount,
-            CONCAT(p.FirstName, " ", p.LastName)
-                AS patronName
+            CONCAT(p.FirstName, " ", p.LastName) AS patronName
          FROM CheckOut c
          JOIN Patron p ON p.PatronID = c.PatronID
          WHERE c.ItemCopyID = ?
            AND c.ReturnDate IS NULL
          FOR UPDATE'
     );
+
     $stmt->execute([$copyID]);
     $loans = $stmt->fetchAll();
 
@@ -75,35 +80,13 @@ try {
     }
 
     $loan = $loans[0];
-    if (isset($_POST['patronID']) && (!is_scalar($_POST['patronID']) || !ctype_digit((string)$_POST['patronID']) || (int)$_POST['patronID'] !== (int)$loan['PatronID'])) {
-        throw new DomainException('Checkout does not belong to the selected patron.');
-    }
-    if (!$loan['MembershipExpiration'] || substr($loan['MembershipExpiration'],0,10) < date('Y-m-d')) {
-        throw new DomainException('Patron membership has expired.');
-    }
 
-    $stmt = $pdo->prepare(
-        'SELECT COALESCE(
-            SUM(GREATEST(
-                COALESCE(Amount, 0) -
-                COALESCE(AmountPaid, 0), 0
-            )), 0)
-         FROM Fine
-         WHERE PatronID = ?'
-    );
-    $stmt->execute([(int)$loan['PatronID']]);
-
-    if ((float)$stmt->fetchColumn() > 0) {
+    if (isset($_POST['patronID']) &&
+        (!is_scalar($_POST['patronID']) ||
+         !ctype_digit((string)$_POST['patronID']) ||
+         (int)$_POST['patronID'] !== (int)$loan['PatronID'])) {
         throw new DomainException(
-            'Renewal denied: patron has outstanding fines.'
-        );
-    }
-
-    $renewalCount = (int)$loan['renewalCount'];
-
-    if ($renewalCount >= 2) {
-        throw new DomainException(
-            'Two-renewal limit reached.'
+            'Checkout does not belong to the selected patron.'
         );
     }
 
@@ -120,8 +103,78 @@ try {
     );
 
     if ($currentDue < $today) {
+        $stmt = $pdo->prepare(
+            'SELECT DailyFineRate
+             FROM Item_Type
+             WHERE ItemTypeID = ?
+                OR LOWER(TRIM(TypeName)) = LOWER(TRIM(?))
+             ORDER BY
+                CASE WHEN ItemTypeID = ? THEN 0 ELSE 1 END
+             LIMIT 1'
+        );
+
+        $stmt->execute([
+            $copy['ItemTypeID'],
+            $copy['ItemType'],
+            $copy['ItemTypeID']
+        ]);
+
+        $rate = $stmt->fetchColumn();
+
+        if ($rate === false || $rate === null ||
+            !is_numeric($rate) || (float)$rate < 0) {
+            throw new DomainException(
+                'No valid fine policy configured.'
+            );
+        }
+
+        $amount = assessOverdueFine(
+            $pdo,
+            $loan,
+            (int)$currentDue->diff($today)->days,
+            (float)$rate
+        );
+
+        $pdo->commit();
+
+        respond([
+            'ok' => false,
+            'error' =>
+                'Overdue item cannot be renewed. Total overdue charge: $' .
+                number_format($amount, 2)
+        ], 409);
+    }
+
+    if (!$loan['MembershipExpiration'] ||
+        substr($loan['MembershipExpiration'], 0, 10) < $today->format('Y-m-d')) {
         throw new DomainException(
-            'Overdue items cannot be renewed.'
+            'Patron membership has expired.'
+        );
+    }
+
+    $stmt = $pdo->prepare(
+        'SELECT COALESCE(
+            SUM(GREATEST(
+                COALESCE(Amount, 0) -
+                COALESCE(AmountPaid, 0), 0
+            )), 0)
+         FROM Fine
+         WHERE PatronID = ?'
+    );
+
+    $stmt->execute([(int)$loan['PatronID']]);
+
+    if ((float)$stmt->fetchColumn() > 0) {
+        throw new DomainException(
+            'Renewal denied: patron has outstanding fines.'
+        );
+    }
+
+    $renewalCount = (int)$loan['renewalCount'];
+
+    if ($renewalCount >= 2) {
+        throw new DomainException(
+            'Two-renewal limit reached.'
         );
     }
 
@@ -132,6 +185,7 @@ try {
            AND PatronID <> ?
            AND Status IN ('Pending', 'Ready')"
     );
+
     $stmt->execute([
         $copyID,
         (int)$loan['PatronID']
@@ -143,20 +197,16 @@ try {
         );
     }
 
-
     $stmt = $pdo->prepare(
         'SELECT LoanPeriodDays
          FROM Item_Type
          WHERE ItemTypeID = ?
-            OR LOWER(TRIM(TypeName)) =
-               LOWER(TRIM(?))
+            OR LOWER(TRIM(TypeName)) = LOWER(TRIM(?))
          ORDER BY
-            CASE
-                WHEN ItemTypeID = ? THEN 0
-                ELSE 1
-            END
+            CASE WHEN ItemTypeID = ? THEN 0 ELSE 1 END
          LIMIT 1'
     );
+
     $stmt->execute([
         $copy['ItemTypeID'],
         $copy['ItemType'],
@@ -167,15 +217,11 @@ try {
 
     if ($days <= 0) {
         throw new DomainException(
-            'No loan period configured for this item type.'
+            'No valid loan period configured for this item type.'
         );
     }
 
-    
-
-    $renewalDue = $today->modify(
-        '+' . $days . ' days'
-    );
+    $renewalDue = $today->modify('+' . $days . ' days');
 
     $newDueDate = $renewalDue > $currentDue
         ? $renewalDue
@@ -190,6 +236,7 @@ try {
          WHERE CheckOutID = ?
            AND ReturnDate IS NULL'
     );
+
     $stmt->execute([
         $newDue,
         (int)$loan['CheckOutID']
