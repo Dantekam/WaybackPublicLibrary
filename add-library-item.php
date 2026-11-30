@@ -8,6 +8,7 @@
     <script src="js/libraryItem.js" defer></script>
 </head>
 <body>
+
 <header class="site-header">
     <h1>Wayback Public Library</h1>
     <h4>Add Library Item</h4>
@@ -26,6 +27,7 @@
                            value="existing" checked>
                     Add a copy of an existing catalog item
                 </label>
+
                 <label>
                     <input type="radio" name="mode" value="new">
                     Create a new catalog item
@@ -41,9 +43,11 @@
                 <label for="catalogSearch">
                     Search by title or Item ID
                 </label>
+
                 <div class="input-row">
                     <input id="catalogSearch" type="search"
                            placeholder="Enter title or Item ID">
+
                     <button id="searchCatalogBtn" type="button">
                         Search
                     </button>
@@ -52,6 +56,7 @@
                 <label for="catalogResults">
                     Select Catalog Item
                 </label>
+
                 <select id="catalogResults"
                         name="existingItemID" required>
                     <option value="">
@@ -116,6 +121,7 @@
                 </div>
 
                 <h4>Authors</h4>
+
                 <p class="item-help">
                     Add all known authors. Leave the author section
                     empty for materials without a named author.
@@ -129,12 +135,14 @@
                                    name="authorFirstName[]"
                                    maxlength="50">
                         </label>
+
                         <label>
                             Last Name
                             <input type="text"
                                    name="authorLastName[]"
                                    maxlength="50">
                         </label>
+
                         <button type="button"
                                 class="remove-author">
                             Remove
@@ -191,21 +199,25 @@
                 New copies begin in Processing and must be
                 confirmed as shelved before checkout.
             </p>
+
+            <div class="library-actions">
+                <button type="submit"
+                        id="saveLibraryBtn"
+                        class="primary-button">
+                    Save Library Item
+                </button>
+            </div>
+
+            <p id="libraryMessage"
+               class="msg item-feedback"
+               role="status"
+               aria-live="polite"></p>
         </section>
 
-        <p id="libraryMessage" class="msg item-feedback"
-           role="status" aria-live="polite"></p>
-
-        <div class="library-actions">
-            <a href="statuses.php">View Item Statuses</a>
-            <a href="index.php?page=checkout">Back to Checkout</a>
-            <button type="submit" id="saveLibraryBtn"
-                    class="primary-button">
-                Save Library Item
-            </button>
-        </div>
     </form>
 </main>
+
 <footer class="site-footer" aria-hidden="true"></footer>
+
 </body>
 </html>
