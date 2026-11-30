@@ -807,7 +807,7 @@ $periodStatCards = [
         <a href="reservations.php">Manage reservations <span aria-hidden="true">&rarr;</span></a>
     </nav>
 </main>
-<script src="js/dashboard.js"></script>
+<script src="js/dashboard.js?v=20261130-2"></script>
 <footer class="site-footer" aria-hidden="true"></footer>
 </body>
 </html>
