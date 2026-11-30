@@ -1,23 +1,19 @@
 <?php
 require __DIR__ . '/script/db_connect.php';
 
-// -----------------------------------------------------------------
-// Which tab is active? 'patron' (default) or 'item'
-// -----------------------------------------------------------------
-$type = $_GET['type'] ?? 'patron';
-if (!in_array($type, ['patron', 'item'], true)) $type = 'patron';
 
-// -----------------------------------------------------------------
-// Search input + filters
-// -----------------------------------------------------------------
+
+$type = 'patron';
+
+
+
 $q           = trim($_GET['q'] ?? '');
-$filterFines  = $_GET['fines']  ?? '';   // '' | 'yes' | 'no'
-$filterStatus = $_GET['status'] ?? '';   // patron: ''|active|expired  item: ''|Available|CheckedOut|…
-$filterMedia  = $_GET['media']  ?? '';   // item type
+$filterFines  = $_GET['fines']  ?? '';
+$filterStatus = $_GET['status'] ?? '';
+$filterMedia  = $_GET['media']  ?? '';
 
-// -----------------------------------------------------------------
-// State
-// -----------------------------------------------------------------
+
+
 $patronId  = 0;
 $patron    = null;
 $fines     = [];
@@ -27,9 +23,8 @@ $items     = [];
 $message   = '';
 $error     = '';
 
-// -----------------------------------------------------------------
-// Load item types up front (used by the item-tab dropdown)
-// -----------------------------------------------------------------
+
+
 $itemTypes = [];
 try {
     $itemTypes = $pdo->query(
@@ -41,9 +36,8 @@ try {
     error_log('item types: ' . $e->getMessage());
 }
 
-// -----------------------------------------------------------------
-// Resolve search term FIRST so POST handlers can use $patronId.
-// -----------------------------------------------------------------
+
+
 if ($q !== '' && $type === 'patron') {
     try {
         if (ctype_digit($q)) {
@@ -102,8 +96,7 @@ if ($q !== '' && $type === 'patron') {
     try {
         $like = '%' . addcslashes($q, '%_\\') . '%';
 
-        // Author is pulled from Item_Author so we don't depend on
-        // an ITEM.Author column existing.
+
         $sql = 'SELECT i.ItemID, i.Title, i.ItemType,
                        (SELECT GROUP_CONCAT(
                                    DISTINCT CONCAT(a.FirstName, " ", a.LastName)
@@ -145,9 +138,8 @@ if ($q !== '' && $type === 'patron') {
     }
 }
 
-// -----------------------------------------------------------------
-// POST handlers: pay one fine, pay all, renew membership
-// -----------------------------------------------------------------
+
+
 if ($_SERVER['REQUEST_METHOD'] === 'POST' && $patronId > 0) {
     $action = $_POST['action'] ?? '';
 
@@ -204,14 +196,13 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && $patronId > 0) {
     }
 }
 
-// -----------------------------------------------------------------
-// Load patron + fines + checkouts (patron tab only)
-// -----------------------------------------------------------------
+
+
 if ($patronId > 0 && $error === '') {
     try {
         $stmt = $pdo->prepare(
             'SELECT PatronID, FirstName, LastName, MembershipExpiration,
-                    MembershipRenewalCount
+                    MembershipRenewalCount, MembershipLastRenewedOn, HomeBranchID
              FROM Patron WHERE PatronID = ?'
         );
         $stmt->execute([$patronId]);
@@ -242,7 +233,7 @@ if ($patronId > 0 && $error === '') {
             }
 
             $stmt = $pdo->prepare(
-                'SELECT c.ItemCopyID, c.CheckOutDate, c.DueDate,
+                'SELECT c.ItemCopyID, c.CheckOutDate, c.DueDate, COALESCE(c.RenewalCount,0) AS RenewalCount,
                         COALESCE(i.Title, ic.Title, "Untitled item") AS item_title
                  FROM CheckOut c
                  JOIN Item_Copy ic ON ic.ItemCopyID = c.ItemCopyID
@@ -252,6 +243,12 @@ if ($patronId > 0 && $error === '') {
             );
             $stmt->execute([$patronId]);
             $checkouts = $stmt->fetchAll();
+            $branches = $pdo->query('SELECT BranchID, BranchName FROM Branch ORDER BY BranchName')->fetchAll();
+            $stmt = $pdo->prepare("SELECT r.ReservationID, r.ItemCopyID, r.Status, COALESCE(i.Title,ic.Title) AS title, b.BranchName FROM Reservation r JOIN Item_Copy ic ON ic.ItemCopyID=r.ItemCopyID LEFT JOIN ITEM i ON i.ItemID=ic.ItemID LEFT JOIN Branch b ON b.BranchID=r.PickupBranchID WHERE r.PatronID=? AND r.Status IN ('Pending','Ready') ORDER BY r.ReservationID DESC");
+            $stmt->execute([$patronId]);
+            $holds = $stmt->fetchAll();
+            $homeName = 'Unassigned';
+            foreach ($branches as $branch) if ((int)$branch['BranchID'] === (int)$patron['HomeBranchID']) $homeName = $branch['BranchName'];
         } else {
             $error = 'No patron with that ID.';
         }
@@ -261,17 +258,14 @@ if ($patronId > 0 && $error === '') {
     }
 }
 
-// Derived values for the view
 $totalBalance = 0.0;
 foreach ($fines as $f) $totalBalance += $f['balance'];
 $openFines = array_values(array_filter($fines, fn($f) => $f['balance'] > 0));
 
-$expired = $patron && $patron['MembershipExpiration']
-    && new DateTimeImmutable($patron['MembershipExpiration']) < new DateTimeImmutable('today');
+$expired = $patron && (!$patron['MembershipExpiration'] || substr($patron['MembershipExpiration'],0,10) < date('Y-m-d'));
 
 $esc = fn($v) => htmlspecialchars((string)$v, ENT_QUOTES, 'UTF-8');
 
-// Tab URLs preserve current query but swap type
 $tabBase = $_GET;
 unset($tabBase['type']);
 $patronTabUrl = '?' . http_build_query(array_merge($tabBase, ['type' => 'patron']));
@@ -282,13 +276,13 @@ $itemTabUrl   = '?' . http_build_query(array_merge($tabBase, ['type' => 'item'])
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>Patron &amp; Item Search - Wayback Public Library</title>
+    <title>Patron Management - Wayback Public Library</title>
     <link rel="stylesheet" href="style/style.css">
 </head>
 <body>
 <header class="site-header">
     <h1>Wayback Public Library</h1>
-    <h4>Search</h4>
+    <h4>Patron Management</h4>
     <?php require __DIR__ . '/includes/navigation.php'; ?>
 </header>
 
@@ -302,20 +296,7 @@ $itemTabUrl   = '?' . http_build_query(array_merge($tabBase, ['type' => 'item'])
             </div>
         </div>
 
-        <nav class="search-tabs" role="tablist" aria-label="Search type">
-            <a href="<?= $esc($patronTabUrl) ?>"
-               role="tab"
-               aria-selected="<?= $type === 'patron' ? 'true' : 'false' ?>"
-               class="search-tab<?= $type === 'patron' ? ' is-active' : '' ?>">
-                Patrons
-            </a>
-            <a href="<?= $esc($itemTabUrl) ?>"
-               role="tab"
-               aria-selected="<?= $type === 'item' ? 'true' : 'false' ?>"
-               class="search-tab<?= $type === 'item' ? ' is-active' : '' ?>">
-                Items
-            </a>
-        </nav>
+        
 
         <form class="patron-search-form" id="patron-search-form" method="get">
             <input type="hidden" name="type" value="<?= $esc($type) ?>">
@@ -478,7 +459,7 @@ $itemTabUrl   = '?' . http_build_query(array_merge($tabBase, ['type' => 'item'])
             <div>
                 <p class="dashboard-eyebrow">PATRON RECORD</p>
                 <h2><?= $esc(trim($patron['FirstName'] . ' ' . $patron['LastName'])) ?></h2>
-                <p class="patron-id-line">Patron ID <?= (int)$patron['PatronID'] ?></p>
+                <p class="patron-id-line">Patron ID <?= (int)$patron['PatronID'] ?> · <?= $esc($homeName) ?></p>
             </div>
             <span class="patron-status<?= $expired ? ' is-blocked' : '' ?>">
                 <?= $expired ? 'Expired' : 'Active' ?>
@@ -523,7 +504,7 @@ $itemTabUrl   = '?' . http_build_query(array_merge($tabBase, ['type' => 'item'])
                                 <th scope="col">Item</th>
                                 <th scope="col">Copy ID</th>
                                 <th scope="col">Checked out</th>
-                                <th scope="col">Due date</th>
+                                <th scope="col">Due date</th><th scope="col">Renewals</th><th scope="col">Action</th>
                             </tr>
                         </thead>
                         <tbody>
@@ -533,6 +514,8 @@ $itemTabUrl   = '?' . http_build_query(array_merge($tabBase, ['type' => 'item'])
                                     <td><?= (int)$c['ItemCopyID'] ?></td>
                                     <td><?= $esc($c['CheckOutDate'] ?: '—') ?></td>
                                     <td><?= $esc($c['DueDate'] ?: '—') ?></td>
+                                    <td><?= (int)$c['RenewalCount'] ?> / 2</td>
+                                    <td><button type="button" class="patron-action-button" data-renew-copy="<?= (int)$c['ItemCopyID'] ?>" <?= $expired || $totalBalance > 0 || $c['RenewalCount'] >= 2 || !$c['DueDate'] || substr($c['DueDate'],0,10) < date('Y-m-d') ? 'disabled' : '' ?>>Renew</button></td>
                                 </tr>
                             <?php endforeach; ?>
                         </tbody>
@@ -541,6 +524,21 @@ $itemTabUrl   = '?' . http_build_query(array_merge($tabBase, ['type' => 'item'])
             <?php endif; ?>
         </section>
 
+        <section class="patron-loans-section" id="patron-circulation" data-patron-id="<?= $patronId ?>">
+            <div class="patron-panel-heading"><div><p class="dashboard-eyebrow">RESERVATIONS</p><h2>Active reservations</h2></div></div>
+            <?php if (!$holds): ?><p class="patron-empty">This patron has no active reservations.</p><?php else: ?>
+            <div class="patron-table-wrap"><table class="patron-table"><thead><tr><th>Item</th><th>Copy ID</th><th>Pickup branch</th><th>Status</th><th>Action</th></tr></thead><tbody>
+            <?php foreach ($holds as $hold): ?><tr><td><?= $esc($hold['title']) ?></td><td><?= (int)$hold['ItemCopyID'] ?></td><td><?= $esc($hold['BranchName'] ?: 'Unassigned') ?></td><td><?= $esc($hold['Status']) ?></td><td><button type="button" class="patron-action-button" data-cancel-hold="<?= (int)$hold['ReservationID'] ?>">Cancel</button></td></tr><?php endforeach; ?>
+            </tbody></table></div><?php endif; ?>
+            <h3>Create reservation</h3>
+            <form id="patron-reservation-form" class="patron-search-form">
+                <input type="hidden" name="patronID" value="<?= $patronId ?>">
+                <label>Item Copy ID<input type="number" name="itemCopyID" min="1" required></label>
+                <label>Pickup branch<select name="pickupBranchID"><option value="">Home branch (<?= $esc($homeName) ?>)</option><?php foreach ($branches as $branch): ?><option value="<?= (int)$branch['BranchID'] ?>"><?= $esc($branch['BranchName']) ?></option><?php endforeach; ?></select></label>
+                <button type="submit" <?= $expired ? 'disabled' : '' ?>>Create reservation</button>
+            </form>
+            <p class="patron-message" id="patron-circulation-message" role="status" aria-live="polite"></p>
+        </section>
         <section class="patron-loans-section">
             <div class="patron-panel-heading">
                 <div>
@@ -621,7 +619,7 @@ $itemTabUrl   = '?' . http_build_query(array_merge($tabBase, ['type' => 'item'])
                     </select>
                 </label>
                 <button type="submit"
-                    id="renew-membership-btn"
+                    id="renew-membership-btn" data-patron-id="<?= $patronId ?>" data-last-renewed-on="<?= $esc($patron['MembershipLastRenewedOn'] ?? '') ?>"
                     class="patron-action-button">
                     <?= $expired ? 'Re-establish membership' : 'Renew membership' ?>
                 </button>

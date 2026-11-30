@@ -1,4 +1,3 @@
-
 (() => {
     'use strict';
 
@@ -22,10 +21,12 @@
         });
 
         const raw = await response.text();
+
         let data;
 
         try {
             data = JSON.parse(raw);
+
         } catch {
             throw new Error('Invalid server response.');
         }
@@ -39,8 +40,10 @@
 
     function cell(row, value) {
         const td = document.createElement('td');
+
         td.textContent = value ?? '—';
         row.appendChild(td);
+
         return td;
     }
 
@@ -50,10 +53,12 @@
 
     function makeButton(label, action, reservationID) {
         const button = document.createElement('button');
+
         button.type = 'button';
         button.textContent = label;
         button.dataset.action = action;
         button.dataset.id = reservationID;
+
         return button;
     }
 
@@ -84,8 +89,11 @@
         if (!filtered.length) {
             const tr = document.createElement('tr');
             const td = cell(tr, 'No matching reservations.');
+
             td.colSpan = 11;
+
             rows.appendChild(tr);
+
             return;
         }
 
@@ -107,21 +115,38 @@
 
             if (r.status === 'Pending') {
                 actions.append(
-                    makeButton('Mark Ready', 'ready', r.reservationID),
-                    makeButton('Cancel', 'cancel', r.reservationID)
+                    makeButton(
+                        'Mark Ready',
+                        'ready',
+                        r.reservationID
+                    ),
+                    makeButton(
+                        'Cancel',
+                        'cancel',
+                        r.reservationID
+                    )
                 );
             }
 
             if (r.status === 'Ready') {
                 actions.append(
-                    makeButton('Fulfill Pickup', 'fulfill',
-                        r.reservationID),
-                    makeButton('Cancel', 'cancel', r.reservationID)
+                    makeButton(
+                        'Fulfill Pickup',
+                        'fulfill',
+                        r.reservationID
+                    ),
+                    makeButton(
+                        'Cancel',
+                        'cancel',
+                        r.reservationID
+                    )
                 );
             }
 
-            if (r.status !== 'Pending' &&
-                r.status !== 'Ready') {
+            if (
+                r.status !== 'Pending' &&
+                r.status !== 'Ready'
+            ) {
                 actions.textContent = '—';
             }
 
@@ -139,16 +164,20 @@
         const oldValue = select.value;
 
         select.replaceChildren(
-            new Option('Select pickup branch', '')
+            new Option("Patron's home branch", '')
         );
 
         for (const branch of data.branches || []) {
             select.add(
-                new Option(branch.BranchName, branch.BranchID)
+                new Option(
+                    branch.BranchName,
+                    branch.BranchID
+                )
             );
         }
 
         select.value = oldValue;
+
         render();
     }
 
@@ -156,19 +185,26 @@
         event.preventDefault();
 
         const button = $('createReservationBtn');
+
         button.disabled = true;
 
         try {
             const data = new FormData(form);
+
             data.append('action', 'create');
 
             const result = await api(
                 'script/reservations.php',
-                { method: 'POST', body: data }
+                {
+                    method: 'POST',
+                    body: data
+                }
             );
 
             form.reset();
+
             await load();
+
             showMessage(result.message);
 
         } catch (error) {
@@ -199,15 +235,20 @@
 
         try {
             const data = new FormData();
+
             data.append('action', action);
             data.append('reservationID', reservationID);
 
             const result = await api(
                 'script/reservations.php',
-                { method: 'POST', body: data }
+                {
+                    method: 'POST',
+                    body: data
+                }
             );
 
             await load();
+
             showMessage(result.message);
 
         } catch (error) {
@@ -216,17 +257,24 @@
         }
     });
 
-    $('reservationSearch').addEventListener('input', render);
+    $('reservationSearch').addEventListener(
+        'input',
+        render
+    );
 
-    $('reservationStatusFilter')
-        .addEventListener('change', render);
+    $('reservationStatusFilter').addEventListener(
+        'change',
+        render
+    );
 
     $('refreshReservations').addEventListener(
         'click',
         async () => {
             try {
                 await load();
+
                 showMessage('Reservations refreshed.');
+
             } catch (error) {
                 showMessage(error.message, true);
             }

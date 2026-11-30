@@ -7,7 +7,6 @@
     <title>Reservations - Wayback Public Library</title>
     <link rel="stylesheet" href="style/style.css">
     <script src="js/reservations.js" defer></script>
-
 </head>
 <body>
 <header class="site-header">
@@ -40,8 +39,7 @@
                 <label>
                     Pickup Branch
                     <select name="pickupBranchID"
-                            id="reservationPickupBranch"
-                            required>
+                            id="reservationPickupBranch">
                         <option value="">Loading branches...</option>
                     </select>
                 </label>

@@ -1,4 +1,3 @@
-
 <?php
 header('Content-Type: application/json; charset=utf-8');
 require __DIR__ . '/db_connect.php';
@@ -32,7 +31,6 @@ $copyID = (int)$raw;
 try {
     $pdo->beginTransaction();
 
-    // Lock the item copy and find its catalog item type.
     $stmt = $pdo->prepare(
         'SELECT
             ic.ItemCopyID,
@@ -53,11 +51,10 @@ try {
         );
     }
 
-    // Lock the active checkout.
     $stmt = $pdo->prepare(
         'SELECT
             c.CheckOutID,
-            c.PatronID,
+            c.PatronID, p.MembershipExpiration,
             c.DueDate,
             COALESCE(c.RenewalCount, 0) AS renewalCount,
             CONCAT(p.FirstName, " ", p.LastName)
@@ -78,8 +75,13 @@ try {
     }
 
     $loan = $loans[0];
+    if (isset($_POST['patronID']) && (!is_scalar($_POST['patronID']) || !ctype_digit((string)$_POST['patronID']) || (int)$_POST['patronID'] !== (int)$loan['PatronID'])) {
+        throw new DomainException('Checkout does not belong to the selected patron.');
+    }
+    if (!$loan['MembershipExpiration'] || substr($loan['MembershipExpiration'],0,10) < date('Y-m-d')) {
+        throw new DomainException('Patron membership has expired.');
+    }
 
-    // Outstanding fines prevent renewal.
     $stmt = $pdo->prepare(
         'SELECT COALESCE(
             SUM(GREATEST(
@@ -97,7 +99,6 @@ try {
         );
     }
 
-    // Maximum two renewals per checkout.
     $renewalCount = (int)$loan['renewalCount'];
 
     if ($renewalCount >= 2) {
@@ -118,14 +119,12 @@ try {
         substr($loan['DueDate'], 0, 10)
     );
 
-    // Do not renew overdue items.
     if ($currentDue < $today) {
         throw new DomainException(
             'Overdue items cannot be renewed.'
         );
     }
 
-    // Do not renew if another patron has an active hold.
     $stmt = $pdo->prepare(
         "SELECT COUNT(*)
          FROM Reservation
@@ -144,8 +143,7 @@ try {
         );
     }
 
-    // Find the configured loan duration by item type.
-    // ItemTypeID takes priority over legacy text matching.
+
     $stmt = $pdo->prepare(
         'SELECT LoanPeriodDays
          FROM Item_Type
@@ -173,22 +171,7 @@ try {
         );
     }
 
-    /*
-     * NON-COMPOUNDING RENEWAL
-     *
-     * Calculate the renewal due date from today,
-     * not from the existing due date.
-     *
-     * Preserve the existing due date if it is later,
-     * so an early renewal never shortens a loan.
-     *
-     * Example: 14-day book loan
-     * Checkout Nov 10 -> Nov 24
-     * Renew Nov 10 -> Nov 24
-     * Renew Nov 10 -> Nov 24
-     *
-     * Renewal count still increases each time.
-     */
+    
 
     $renewalDue = $today->modify(
         '+' . $days . ' days'

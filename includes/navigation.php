@@ -14,7 +14,6 @@ $navigation = [
     'patron.php' => 'Patrons',
     'index.php?page=checkout' => 'Checkout',
     'checkin.php' => 'Check-in',
-    'renewal.php' => 'Renewals',
     'reservations.php' => 'Reservations',
     'statuses.php' => 'Item Statuses',
     'add-library-item.php' => 'Add Library Item'

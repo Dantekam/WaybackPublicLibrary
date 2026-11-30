@@ -155,15 +155,14 @@ try {
         $copyID = positive('itemCopyID');
         $pickupID = positive('pickupBranchID');
 
-        if (!$patronID || !$copyID || !$pickupID) {
-            failBusiness('Patron, copy, and pickup branch are required.');
-        }
+        if (!$patronID || !$copyID) failBusiness('Patron and copy are required.');
+        if (($_POST['pickupBranchID'] ?? '') !== '' && !$pickupID) failBusiness('Invalid pickup branch.');
 
         $pdo->beginTransaction();
 
         $stmt = $pdo->prepare(
             'SELECT ItemCopyID, ItemID, Status,
-                    CurrentBranchID, RoutingStatus
+                    CurrentBranchID, RoutingStatus, DestinationBranchID
              FROM Item_Copy
              WHERE ItemCopyID = ? FOR UPDATE'
         );
@@ -181,16 +180,21 @@ try {
         }
 
         $stmt = $pdo->prepare(
-            'SELECT MembershipExpiration
+            'SELECT MembershipExpiration, HomeBranchID
              FROM Patron WHERE PatronID = ?'
         );
         $stmt->execute([$patronID]);
-        $expiry = $stmt->fetchColumn();
+        $patron = $stmt->fetch();
+        $expiry = $patron['MembershipExpiration'] ?? null;
 
         if (!$expiry || $expiry < date('Y-m-d')) {
             failBusiness('Patron not found or membership expired.');
         }
 
+        if (!$pickupID) $pickupID = (int)($patron['HomeBranchID'] ?? 0);
+        if (!$pickupID) failBusiness('Select a pickup branch. Patron has no home branch.');
+        if (!$copy['CurrentBranchID']) failBusiness('Copy has no current branch.');
+        if ($copy['RoutingStatus'] === 'InTransit' && (int)$copy['DestinationBranchID'] !== $pickupID) failBusiness('Copy is in transit to another branch. Reserve after arrival.');
         $stmt = $pdo->prepare(
             'SELECT COUNT(*) FROM Branch WHERE BranchID = ?'
         );
@@ -265,15 +269,15 @@ try {
             );
             $stmt->execute([$copyID]);
 
-        } elseif ($copy['Status'] === 'Available') {
+        } elseif (in_array($copy['Status'], ['Available','Processing'], true) && $copy['RoutingStatus'] !== 'InTransit') {
             $stmt = $pdo->prepare(
                 "UPDATE Item_Copy
                  SET Status = 'Processing',
-                     RoutingStatus = 'AwaitingTransport',
+                     RoutingStatus = ?,
                      DestinationBranchID = ?
                  WHERE ItemCopyID = ?"
             );
-            $stmt->execute([$pickupID, $copyID]);
+            $stmt->execute([$sameBranch ? 'AwaitingReshelving' : 'AwaitingTransport', $sameBranch ? null : $pickupID, $copyID]);
         }
 
         $pdo->commit();
@@ -326,8 +330,7 @@ try {
 
         releaseHold($pdo, $reservation, 'Cancelled');
 
-        // A cancelled pending hold must no longer force
-        // transport to the former pickup branch.
+
         if ($reservation['Status'] === 'Pending' &&
             $copy['Status'] === 'Processing' &&
             $copy['RoutingStatus'] === 'AwaitingTransport') {
